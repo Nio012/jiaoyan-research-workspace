@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+
+# Secrets & local env (NEVER commit API keys!)
+.env
+.env.*
+!.env.example
+data_cache/.local_secrets.json
+
+# Runtime databases, caches & personal reports
+data_cache/
+reports/
+logs/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+skills/enterprise-fundamental-research-skill/outputs/reports/*.md
+skills/enterprise-fundamental-research-skill/outputs/models/*.md
+skills/enterprise-fundamental-research-skill/outputs/source_logs/*.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

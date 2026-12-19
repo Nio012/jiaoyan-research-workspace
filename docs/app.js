@@ -1,0 +1,1745 @@
+const state = {
+  research_sessions: [],
+  activeResearchSession: null,
+  reports: [],
+  stock_reports: [],
+  industry_reports: [],
+  trades: [],
+  attributions: [],
+  profiles: [],
+  conversations: [],
+  ideas: [],
+  pipeline: {},
+  datasources: {},
+  settings: {},
+  activeReport: null,
+  activeReportMarkdown: "",
+  activeStockReport: null,
+  activeStockMarkdown: "",
+  activeIndustryReport: null,
+  activeIndustryMarkdown: "",
+  activeAttribution: null,
+  activeConversation: null,
+  activeProfile: null,
+  lastPipelinePollAt: 0,
+  etfUrl: "http://127.0.0.1:8766",
+  etfLoaded: false,
+  overview: null,
+  activeSynthMarkdown: "",
+};
+
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  const data = await response.json().catch(() => ({ error: "响应格式错误" }));
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+const researchStageNames = {
+  queued: "等待开始",
+  collecting: "正在重新采集数据",
+  validating: "正在核验并封存快照",
+  snapshot_ready: "数据快照已封存",
+  analyzing: "正在调用所选模型分析",
+  analyzing_rough: "正在粗读年报/季报材料",
+  analyzing_final: "正在精读并生成个股报告",
+  completed: "已完成",
+  collection_failed: "采集失败",
+  analysis_failed: "分析失败",
+  failed: "运行失败",
+};
+
+// Kept as documented compatibility routes for older local clients; the UI uses research runs.
+const legacyGenerationEndpoints = Object.freeze({
+  premarket: "/api/reports/generate",
+  stock: "/api/stocks/reports/generate",
+  industry: "/api/industry/reports/generate",
+});
+
+function todayShanghaiDate() {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date()).filter((item) => item.type !== "literal").map((item) => [item.type, item.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function secondsSince(value, fallbackStartedAt) {
+  const parsed = Date.parse(value || "");
+  const started = Number.isNaN(parsed) ? fallbackStartedAt : parsed;
+  return Math.max(0, Math.round((Date.now() - started) / 1000));
+}
+
+function formatDuration(seconds) {
+  const value = Math.max(0, Math.round(Number(seconds) || 0));
+  if (value < 60) return `${value}秒`;
+  const minutes = Math.floor(value / 60);
+  const rest = value % 60;
+  if (minutes < 60) return rest ? `${minutes}分${rest}秒` : `${minutes}分钟`;
+  const hours = Math.floor(minutes / 60);
+  const minuteRest = minutes % 60;
+  return minuteRest ? `${hours}小时${minuteRest}分钟` : `${hours}小时`;
+}
+
+function formatElapsed(run, startedAt) {
+  return ` · 已用 ${formatDuration(secondsSince(run.created_at, startedAt))}`;
+}
+
+function formatEta(run, startedAt) {
+  const total = Number(run.progress_total || 0);
+  const completed = Number(run.progress_completed || 0);
+  const stageElapsed = secondsSince(run.updated_at || run.created_at, startedAt);
+  if (run.stage === "analyzing_final") {
+    const normalSeconds = 360;
+    const remaining = Math.max(0, normalSeconds - stageElapsed);
+    if (remaining > 0) return ` · 预计还需约 ${formatDuration(remaining)}`;
+    return " · 已超出常规耗时，仍在等待模型";
+  }
+  if (run.stage === "analyzing_rough") {
+    const normalSeconds = 180;
+    const remaining = Math.max(0, normalSeconds - stageElapsed);
+    if (remaining > 0) return ` · 预计还需约 ${formatDuration(remaining)}`;
+    return " · 粗读耗时偏长，仍在等待模型";
+  }
+  if (total > 0 && completed > 0 && completed < total) {
+    const elapsedSeconds = Math.max(1, secondsSince(run.created_at, startedAt));
+    const remainingSeconds = Math.ceil(((total - completed) * elapsedSeconds) / completed);
+    return ` · 预计还需约 ${formatDuration(remainingSeconds)}`;
+  }
+  if (["analyzing_rough", "analyzing_final"].includes(run.stage)) return " · 预计还需约 1–3 分钟";
+  return "";
+}
+
+async function pollResearchRun(runId, button) {
+  const startedAt = Date.now();
+  while (true) {
+    const run = await api(`/api/research-runs/${runId}`);
+    const stage = researchStageNames[run.stage] || run.stage || "处理中";
+    const progress = run.progress_total ? ` ${run.progress_completed}/${run.progress_total}` : "";
+    const elapsed = formatElapsed(run, startedAt);
+    const eta = formatEta(run, startedAt);
+    button.textContent = `${stage}${progress}${elapsed}${eta}`;
+    if (["completed", "completed_with_gaps"].includes(run.status)) return run;
+    if (run.status === "failed") throw new Error(`${stage}失败：${run.error_message || "研究运行失败"}`);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+async function startFreshResearch(module, request, button) {
+  const run = await api("/api/research-runs", {
+    method: "POST",
+    body: JSON.stringify({ module, request }),
+  });
+  return pollResearchRun(run.id, button);
+}
+
+function esc(value = "") {
+  return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+}
+
+function formatReportTime(value) {
+  if (!value) return "时间未标注";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 16).replace("T", " ");
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date).filter((item) => item.type !== "literal").map((item) => [item.type, item.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+}
+
+function toast(message, error = false) {
+  const el = $("#toast");
+  if (!el) return;
+  el.textContent = message;
+  el.className = `toast show${error ? " error" : ""}`;
+  clearTimeout(window._toast);
+  window._toast = setTimeout(() => { el.className = "toast"; }, 2800);
+}
+
+async function copyMarkdown(text, label = "报告") {
+  if (!text) return toast(`当前没有可复制的${label}`, true);
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    toast(`已复制${label} Markdown`);
+  } catch {
+    toast("复制失败，请手动选中复制", true);
+  }
+}
+
+function safeHref(rawUrl = "") {
+  const trimmed = String(rawUrl).trim();
+  if (/^(https?:\/\/|mailto:|\/)/i.test(trimmed)) return trimmed;
+  return "";
+}
+
+function inline(text = "") {
+  const tokens = [];
+  let output = esc(text).replace(/`([^`]+)`/g, (_match, code) => {
+    const token = `\u0000CODE${tokens.length}\u0000`;
+    tokens.push(`<code>${code}</code>`);
+    return token;
+  });
+  output = output.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_match, label, url) => {
+    const safe = safeHref(url.replace(/&amp;/g, "&"));
+    return safe ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+  });
+  output = output
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/~~(.+?)~~/g, "<del>$1</del>")
+    .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+  return output.replace(/\u0000CODE(\d+)\u0000/g, (_match, idx) => tokens[Number(idx)] || "");
+}
+
+function markdown(text = "") {
+  const lines = String(text || "").split(/\r?\n/);
+  let html = "";
+  let index = 0;
+  let inCode = false;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (line.trim().startsWith("```")) {
+      inCode = !inCode;
+      html += inCode ? "<pre><code>" : "</code></pre>";
+      index += 1;
+      continue;
+    }
+    if (inCode) {
+      html += `${esc(line)}\n`;
+      index += 1;
+      continue;
+    }
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      html += "<hr>";
+      index += 1;
+      continue;
+    }
+    if (/^\|.+\|$/.test(line.trim()) && index + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[index + 1].trim())) {
+      const head = line.trim().split("|").slice(1, -1);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && /^\|.+\|$/.test(lines[index].trim())) {
+        rows.push(lines[index].trim().split("|").slice(1, -1));
+        index += 1;
+      }
+      html += `<div class="table-wrap"><table><thead><tr>${head.map((cell) => `<th>${inline(cell.trim())}</th>`).join("")}</tr></thead><tbody>`;
+      html += rows.map((row) => `<tr>${row.map((cell) => `<td>${inline(cell.trim())}</td>`).join("")}</tr>`).join("");
+      html += "</tbody></table></div>";
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = heading[1].length;
+      html += `<h${level}>${inline(heading[2])}</h${level}>`;
+      index += 1;
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const quoteLines = [];
+      while (index < lines.length && /^>\s?/.test(lines[index])) {
+        quoteLines.push(lines[index].replace(/^>\s?/, ""));
+        index += 1;
+      }
+      let alertClass = "";
+      const alertMatch = quoteLines[0]?.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      if (alertMatch) {
+        alertClass = ` class="alert-${alertMatch[1].toLowerCase()}"`;
+        const titleMap = { note: "说明", tip: "提示", important: "重点", warning: "风险提示", caution: "警示" };
+        const label = titleMap[alertMatch[1].toLowerCase()] || alertMatch[1];
+        quoteLines[0] = `**${label}**${alertMatch[2] ? `：${alertMatch[2]}` : ""}`;
+      }
+      html += `<blockquote${alertClass}>${quoteLines.map((item) => inline(item)).join("<br>")}</blockquote>`;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      html += "<ul>";
+      while (index < lines.length && /^\s*[-*]\s+/.test(lines[index])) {
+        html += `<li>${inline(lines[index].replace(/^\s*[-*]\s+/, ""))}</li>`;
+        index += 1;
+      }
+      html += "</ul>";
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      html += "<ol>";
+      while (index < lines.length && /^\s*\d+\.\s+/.test(lines[index])) {
+        html += `<li>${inline(lines[index].replace(/^\s*\d+\.\s+/, ""))}</li>`;
+        index += 1;
+      }
+      html += "</ol>";
+      continue;
+    }
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+    html += `<p>${inline(line)}</p>`;
+    index += 1;
+  }
+  if (inCode) html += "</code></pre>";
+  return html;
+}
+
+const viewMeta = {
+  overview: ["DECISION OVERVIEW", "决策总览"],
+  sessions: ["RESEARCH SESSION", "研究会话"],
+  reports: ["DAILY RESEARCH", "研究报告"],
+  stocks: ["STOCK DEEP DIVE", "个股分析"],
+  industry: ["INDUSTRY CHAIN", "行业研究"],
+  attribution: ["ATTRIBUTION REVIEW", "持仓归因"],
+  chat: ["TEMPORARY DIALOGUE", "临时对话"],
+  ideas: ["THESIS MEMORY", "观点记忆"],
+  etf: ["ETF FLOW DASHBOARD", "ETF 申赎"],
+  settings: ["MODEL & SECRETS", "模型设置"],
+};
+
+async function ensureEtfPanel(forceReload = false) {
+  const frame = $("#etf-frame");
+  const offline = $("#etf-offline");
+  const msg = $("#etf-offline-msg");
+  const direct = $("#etf-direct-link");
+  if (!frame || !offline) return;
+  if (state.etfLoaded && !forceReload) {
+    offline.hidden = true;
+    frame.hidden = false;
+    return;
+  }
+  try {
+    const status = await api("/api/etf/status");
+    state.etfUrl = status.url || state.etfUrl;
+    if (direct) {
+      direct.href = state.etfUrl;
+      direct.textContent = `直接打开 ${state.etfUrl} ↗`;
+    }
+    if (status.online) {
+      offline.hidden = true;
+      frame.hidden = false;
+      const targetSrc = status.embed_url || `${state.etfUrl}/?embed=1`;
+      if (forceReload || frame.src !== targetSrc) frame.src = targetSrc;
+      state.etfLoaded = true;
+    } else {
+      state.etfLoaded = false;
+      frame.hidden = true;
+      offline.hidden = false;
+      if (msg) msg.textContent = `未检测到本地 ETF 申赎面板（${state.etfUrl}）。请使用桌面快捷脚本同时启动两个服务，然后点击“重新检测并加载”。`;
+    }
+  } catch (error) {
+    state.etfLoaded = false;
+    frame.hidden = true;
+    offline.hidden = false;
+    if (msg) msg.textContent = `检测 ETF 面板状态失败：${error.message}`;
+  }
+}
+
+function switchView(name, updateHash = true) {
+  const target = viewMeta[name] ? name : "overview";
+  $$(".view").forEach((item) => item.classList.remove("active"));
+  $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === target));
+  $(`#view-${target}`).classList.add("active");
+  document.body.classList.toggle("etf-mode", target === "etf");
+  $("#view-eyebrow").textContent = viewMeta[target][0];
+  $("#view-title").textContent = viewMeta[target][1];
+  $("#sync-reports").style.display = target === "reports" ? "" : "none";
+  if (target === "etf") ensureEtfPanel(false);
+  if (target === "overview" && !state.overview) loadOverview(false);
+  if (updateHash && window.location.hash !== `#${target}`) {
+    window.history.replaceState(null, "", `#${target}`);
+  }
+}
+
+function fmtSigned(val, digits = 2, suffix = "") {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+  const n = Number(val);
+  return `${n > 0 ? "+" : ""}${n.toFixed(digits)}${suffix}`;
+}
+
+async function loadOverview(force = false) {
+  const btn = $("#ov-refresh");
+  if (btn && force) {
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+  }
+  try {
+    const data = await api(`/api/overview${force ? "?refresh=1" : ""}`);
+    state.overview = data;
+    renderOverview();
+    if (force) toast("已刷新同花顺 fuyao 与 ETF 实时数据");
+  } catch (error) {
+    toast(`决策总览加载失败：${error.message}`, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "刷新实时数据";
+    }
+  }
+}
+
+function renderOverview() {
+  const ov = state.overview;
+  if (!ov) return;
+  const headline = ov.headline || {};
+  const macro = ov.macro || {};
+  const etf = ov.etf || {};
+  const sig = etf.latest_signal || null;
+  const spreads = macro.style_spreads || {};
+  const sent = macro.sentiment || {};
+
+  const pill = $("#ov-stance-pill");
+  pill.className = `ov-pill ${headline.tone || "info"}`;
+  pill.textContent = headline.stance || "中性震荡";
+  $("#ov-budget").textContent = `仓位风险预算：${headline.position_budget || "50%–65%"}`;
+  $("#ov-style-tilt").textContent = `风格倾向：${headline.style_tilt || "--"} ｜ 快照时间：${formatReportTime(ov.generated_at)}`;
+
+  const fuyaoList = ov.data_layer?.fuyao_configured || [];
+  $("#ov-source-strip").innerHTML = [
+    `<span class="ov-src-tag ${fuyaoList.length ? "ok" : "warn"}">● 同花顺 fuyao MCP：${fuyaoList.length ? `已接入 ${fuyaoList.length} 通道` : "未配置"}</span>`,
+    `<span class="ov-src-tag ${etf.online ? "ok" : "warn"}">● ETF 资金面板：${etf.online ? "在线联动" : "离线（未启动 8766）"}</span>`,
+    `<span class="ov-src-tag">● 个股深度报告：${(ov.latest_reports?.stocks || []).length} 份 ｜ 活跃观点：${(ov.active_ideas || []).length} 条</span>`,
+  ].join("");
+
+  const tempVal = macro.temperature;
+  const tempPos = tempVal != null ? Math.max(2, Math.min(98, Number(tempVal))) : 50;
+  const gvd = spreads.growth_vs_dividend_pp;
+  const svl = spreads.small_vs_large_pp;
+  const ntFlow = sig?.nt_flow_20d;
+  const ntCls = ntFlow > 0 ? "inflow" : ntFlow < 0 ? "outflow" : "";
+  const spreadCls = gvd > 0 ? "up" : gvd < 0 ? "down" : "";
+
+  $("#ov-kpi-grid").innerHTML = `
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">宏观风偏温度</span>
+      <b class="ov-kpi-val">${tempVal != null ? `${tempVal} / 100` : "--"}</b>
+      <div class="ov-temp-bar"><i style="left:${tempPos}%"></i></div>
+      <small>${esc(macro.regime || "--")} · ${esc(macro.style_hint || "")}</small>
+    </div>
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">全 A 两市成交额</span>
+      <b class="ov-kpi-val">${macro.total_turnover_yi != null ? `${Number(macro.total_turnover_yi).toLocaleString("zh-CN")} 亿` : "--"}</b>
+      <small>同花顺指数实时（沪 + 深）</small>
+    </div>
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">成长 vs 红利剪刀差</span>
+      <b class="ov-kpi-val ${spreadCls}">${fmtSigned(gvd, 2, " pp")}</b>
+      <small>小盘 vs 大盘：${fmtSigned(svl, 2, " pp")} ｜ 科创 vs 300：${fmtSigned(spreads.star_vs_hs300_pp, 2, " pp")}</small>
+    </div>
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">涨跌停情绪（${esc(sent.trade_date || "--")}）</span>
+      <b class="ov-kpi-val">${sent.limit_up_count ?? "--"} 涨 / ${sent.limit_down_count ?? "--"} 跌</b>
+      <small>炸板 ${sent.limit_break_count ?? "--"} 家 ｜ 封板率 ${sent.seal_rate_pct != null ? `${sent.seal_rate_pct}%` : "--"}</small>
+    </div>
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">国家队 20 日净申赎</span>
+      <b class="ov-kpi-val ${ntCls}">${sig ? `${fmtSigned(ntFlow, 1, " 亿")}` : "离线"}</b>
+      <small>${sig ? esc(sig.headline || "").slice(0, 26) : "启动 8766 ETF 面板获取"}</small>
+    </div>
+    <div class="ov-kpi panel">
+      <span class="ov-kpi-label">250 日价格分位</span>
+      <b class="ov-kpi-val">${sig ? `${Number(sig.hs300_pct_250).toFixed(1)}%` : "--"}</b>
+      <small>${sig ? `沪深300｜创 ${Number(sig.cyb_pct_250).toFixed(1)}%｜科 ${Number(sig.kc50_pct_250).toFixed(1)}%` : "暂无分位数据"}</small>
+    </div>
+  `;
+
+  // Synthesis history & latest conclusion
+  const synths = ov.syntheses || [];
+  const histSel = $("#ov-synth-history");
+  histSel.innerHTML = synths.length
+    ? synths.map((s) => `<option value="${esc(s.id)}">${esc(formatReportTime(s.generated_at))} · ${esc(s.model_name || "模型")}</option>`).join("")
+    : '<option value="">暂无历史研判</option>';
+  if (synths.length) {
+    renderOverviewSynthesis(synths[0]);
+  }
+
+  // Sector resonance table
+  const sectors = ov.sector_matrix || [];
+  $("#ov-sector-tbody").innerHTML = sectors.length
+    ? sectors.map((row) => {
+        const fCls = row.flow_20d_yi > 0 ? "c-inflow" : row.flow_20d_yi < 0 ? "c-outflow" : "";
+        const rCls = row.twr_pct > 0 ? "c-up" : row.twr_pct < 0 ? "c-down" : "";
+        const repBtn = row.matched_industry_report_id
+          ? `<button class="link-btn" data-open-ind="${esc(row.matched_industry_report_id)}">查看研报</button>`
+          : '<span class="muted">未覆盖</span>';
+        return `<tr>
+          <td><b>${esc(row.sector)}</b></td>
+          <td>${row.end_aum_yi != null ? Number(row.end_aum_yi).toFixed(1) : "--"}</td>
+          <td class="${fCls}">${fmtSigned(row.flow_20d_yi, 2, " 亿")}</td>
+          <td class="${rCls}">${fmtSigned(row.twr_pct, 1, "%")}</td>
+          <td><span class="tag">${esc(row.flow_signal)}</span></td>
+          <td>${repBtn}</td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="6" class="muted">ETF 面板未在线或暂无行业资金流数据</td></tr>';
+  $$("#ov-sector-tbody [data-open-ind]").forEach((btn) => {
+    btn.onclick = async () => {
+      await openIndustryReport(btn.dataset.openInd);
+      switchView("industry");
+    };
+  });
+
+  // Fuyao core indices table
+  const indices = macro.indices || [];
+  $("#ov-indices-tbody").innerHTML = indices.length
+    ? indices.map((idx) => {
+        const cls = idx.change_pct > 0 ? "c-up" : idx.change_pct < 0 ? "c-down" : "";
+        return `<tr>
+          <td><b>${esc(idx.name)}</b> <small class="muted">${esc(idx.code)}</small></td>
+          <td>${esc(idx.group)}</td>
+          <td>${idx.last_price != null ? Number(idx.last_price).toFixed(2) : "--"}</td>
+          <td class="${cls}">${fmtSigned(idx.change_pct, 2, "%")}</td>
+          <td>${idx.turnover_yi != null ? Number(idx.turnover_yi).toFixed(1) : "--"}</td>
+        </tr>`;
+      }).join("")
+    : `<tr><td colspan="5" class="muted">${esc((macro.data_gaps || ["暂无指数快照"]).join("；"))}</td></tr>`;
+
+  // Catalysts list
+  renderOverviewCatalysts(ov.catalysts || []);
+
+  // Portfolio watchlist & risk health
+  renderOverviewPortfolio(ov.portfolio || {});
+}
+
+function renderOverviewSynthesis(synth) {
+  if (!synth) return;
+  state.activeSynthMarkdown = synth.summary_markdown || "";
+  $("#ov-copy-synth").hidden = !state.activeSynthMarkdown;
+  $("#ov-synth-body").innerHTML = markdown(state.activeSynthMarkdown);
+}
+
+function renderOverviewCatalysts(list) {
+  $("#ov-cat-list").innerHTML = list.length
+    ? list.map((c) => `
+        <div class="ov-cat-item ${esc(c.impact || "neutral")} ${c.status === "done" ? "done" : ""}">
+          <div class="ov-cat-top">
+            <div>
+              <span class="ov-cat-date">${esc(c.event_date)}</span>
+              <span class="tag">${esc(c.category)}</span>
+              ${c.stock_name ? `<b>${esc(c.stock_name)}</b> <small class="muted">${esc(c.stock_code)}</small>` : ""}
+            </div>
+            <div>
+              <button class="link-btn" data-toggle-cat="${esc(c.id)}" data-status="${c.status === "done" ? "pending" : "done"}">${c.status === "done" ? "恢复待办" : "标为已验证"}</button>
+              <button class="link-btn danger" data-del-cat="${esc(c.id)}">删除</button>
+            </div>
+          </div>
+          <div class="ov-cat-title">${esc(c.title)}</div>
+          ${c.verification_note ? `<div class="ov-cat-note">核验要点：${esc(c.verification_note)}</div>` : ""}
+        </div>`).join("")
+    : '<div class="empty-state"><span>暂无催化剂节点，点击右上角「＋ 新增节点」录入财报、解禁或临床窗口。</span></div>';
+
+  $$("#ov-cat-list [data-toggle-cat]").forEach((btn) => {
+    btn.onclick = async () => {
+      const target = list.find((item) => item.id === btn.dataset.toggleCat);
+      if (!target) return;
+      try {
+        const res = await api(`/api/catalysts/${target.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ ...target, status: btn.dataset.status }),
+        });
+        if (state.overview) state.overview.catalysts = res.catalysts;
+        renderOverviewCatalysts(res.catalysts);
+        toast("催化节点状态已更新");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+  $$("#ov-cat-list [data-del-cat]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/catalysts/${btn.dataset.delCat}`, { method:'DELETE' });
+        if (state.overview) state.overview.catalysts = res.catalysts;
+        renderOverviewCatalysts(res.catalysts);
+        toast("已删除催化节点");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+}
+
+function renderOverviewPortfolio(portfolio) {
+  const items = portfolio.items || [];
+  $("#ov-weight-summary").textContent = `合计目标权重 ${Number(portfolio.total_weight_pct || 0).toFixed(1)}%`;
+
+  const warnings = portfolio.risk_warnings || [];
+  const riskEl = $("#ov-risk-strip");
+  if (warnings.length) {
+    riskEl.hidden = false;
+    riskEl.textContent = `组合风控提醒：${warnings.join("；")}`;
+  } else {
+    riskEl.hidden = true;
+  }
+
+  const roles = portfolio.role_breakdown || {};
+  $("#ov-role-pills").innerHTML = Object.entries(roles).map(([role, w]) => {
+    const cls = role.includes("底仓") ? "core" : role.includes("进攻") ? "attack" : role.includes("卫星") ? "option" : "";
+    return `<span class="role-pill ${cls}">${esc(role)}：${Number(w).toFixed(0)}%</span>`;
+  }).join("") || '<span class="muted">暂无角色分布</span>';
+
+  $("#ov-wl-tbody").innerHTML = items.length
+    ? items.map((item) => {
+        const repBtn = item.latest_report_id
+          ? `<button class="link-btn" data-open-stock="${esc(item.latest_report_id)}">深度报告(${esc(item.latest_report_date)})</button>`
+          : '<span class="muted">暂无报告</span>';
+        return `<tr>
+          <td><b>${esc(item.stock_name)}</b><br><small class="muted">${esc(item.stock_code)}</small></td>
+          <td><span class="tag">${esc(item.portfolio_role)}</span></td>
+          <td><b>${Number(item.target_weight_pct || 0).toFixed(0)}%</b></td>
+          <td>${esc(item.factor_tag || "--")}</td>
+          <td><div>${esc(item.core_thesis || "--")}</div><small class="muted">${esc(item.valuation_zone || "")}</small></td>
+          <td><span class="c-up">${esc(item.invalidation_line || "--")}</span></td>
+          <td>${repBtn}<button class="link-btn danger" data-del-wl="${esc(item.id)}">移除</button></td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="7" class="muted">暂无观察池标的，点击右上角「＋ 添加/更新标的」建立组合体检台账。</td></tr>';
+
+  $$("#ov-wl-tbody [data-open-stock]").forEach((btn) => {
+    btn.onclick = async () => {
+      await openStockReport(btn.dataset.openStock);
+      switchView("stocks");
+    };
+  });
+  $$("#ov-wl-tbody [data-del-wl]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api(`/api/watchlist/${btn.dataset.delWl}`, { method:'DELETE' });
+        await loadOverview(false);
+        toast("已从观察池移除");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+}
+
+async function synthesizeOverview() {
+  const profileId = $("#ov-profile").value;
+  const focus = $("#ov-focus").value.trim();
+  const btn = $("#ov-synthesize");
+  if (!profileId) return toast("请选择综合研判推理模型", true);
+  btn.disabled = true;
+  btn.textContent = "正在聚合全维度数据并推演…";
+  try {
+    const result = await api("/api/overview/synthesize", {
+      method: "POST",
+      body: JSON.stringify({ profile_id: profileId, focus }),
+    });
+    if (state.overview) {
+      state.overview.syntheses = result.syntheses || [];
+      state.overview.latest_synthesis = result.synthesis;
+    }
+    const histSel = $("#ov-synth-history");
+    histSel.innerHTML = (result.syntheses || [])
+      .map((s) => `<option value="${esc(s.id)}">${esc(formatReportTime(s.generated_at))} · ${esc(s.model_name || "模型")}</option>`)
+      .join("");
+    renderOverviewSynthesis(result.synthesis);
+    toast("统一综合研判已生成并归档");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✦ 一键综合研判";
+  }
+}
+
+function hasActivePipelineJob() {
+  const jobs = state.pipeline?.jobs || [];
+  return jobs.some((job) => ["queued", "running", "cancelling"].includes(job.status));
+}
+
+function renderPipeline() {
+  const idx = state.pipeline.indexes_batches || { completed: 0, total: 1, stale: 0 };
+  const industry = state.pipeline.industry_batches || { completed: 0, total: 11, stale: 0 };
+  const overseas = state.pipeline.overseas_batches || { completed: 0, total: 6, stale: 0 };
+  const geopolitics = state.pipeline.geopolitics_batches || { completed: 0, total: 1, stale: 0 };
+  const jobs = state.pipeline.jobs || [];
+  const active = jobs.find((job) => ["queued", "running", "cancelling"].includes(job.status));
+  const industryWindow = industry.window_start ? formatReportTime(industry.window_start) : "未建立窗口";
+  const overseasWindow = overseas.window_start ? formatReportTime(overseas.window_start) : "未建立窗口";
+
+  $("#industry-progress").textContent = `${industry.completed} / ${industry.total}`;
+  $("#overseas-progress").textContent = `${overseas.completed} / ${overseas.total}`;
+  $("#industry-bar").style.width = `${Math.min(100, industry.total ? (industry.completed / industry.total) * 100 : 0)}%`;
+  $("#overseas-bar").style.width = `${Math.min(100, overseas.total ? (overseas.completed / overseas.total) * 100 : 0)}%`;
+  $("#pipeline-note").textContent = active
+    ? "本机 Python 正在分批采集"
+    : `指数 ${idx.completed}/${idx.total}｜行业窗口 ${industryWindow}，过期 ${industry.stale || 0} 批｜海外窗口 ${overseasWindow}，过期 ${overseas.stale || 0} 批｜新闻 ${geopolitics.completed}/${geopolitics.total}`;
+  $("#job-status").textContent = active
+    ? `${active.job_type === "industry" ? "行业" : active.job_type === "overseas" ? "海外" : active.job_type === "premarket" ? "盘前总控" : active.job_type === "indexes" ? "指数" : "新闻"} · ${active.message} · ${active.completed_batches}/${active.total_batches}`
+    : `当前窗口待命 · 指数 ${idx.completed}/${idx.total} · 行业 ${industry.completed}/${industry.total} · 海外 ${overseas.completed}/${overseas.total} · 新闻 ${geopolitics.completed}/${geopolitics.total}`;
+
+  const pill = $("#topbar-pipeline-pill");
+  if (pill) {
+    pill.classList.toggle("running", !!active);
+    pill.textContent = active
+      ? `采集中 ${active.completed_batches}/${active.total_batches}`
+      : `行业 ${industry.completed}/${industry.total} · 海外 ${overseas.completed}/${overseas.total}`;
+  }
+
+  $("#generate-report").disabled = !!active;
+  $("#run-premarket").disabled = !!active;
+  $("#run-indexes").disabled = !!active;
+  $("#run-industry").disabled = !!active;
+  $("#run-overseas").disabled = !!active;
+  $("#stop-job").hidden = !active;
+  $("#stop-job").dataset.jobId = active?.id || "";
+}
+
+function renderDataSource() {
+  const ready = !!state.datasources?.eastmoney?.key_present;
+  $("#eastmoney-key-status").textContent = ready ? "已保存在 Keychain" : "尚未配置密钥";
+  $("#eastmoney-key-status").classList.toggle("ready", ready);
+  $("#delete-eastmoney-key").style.visibility = ready ? "visible" : "hidden";
+}
+
+async function refreshPipeline(force = false) {
+  if (document.hidden && !force) return;
+  const now = Date.now();
+  const minInterval = hasActivePipelineJob() ? 2000 : 12000;
+  if (!force && now - state.lastPipelinePollAt < minInterval) return;
+  state.lastPipelinePollAt = now;
+  try {
+    const data = await api("/api/pipeline");
+    state.pipeline = data.pipeline || state.pipeline;
+    state.datasources = data.datasources || state.datasources;
+    renderPipeline();
+    renderDataSource();
+  } catch (error) {
+    if (force) toast(error.message, true);
+  }
+}
+
+async function startJob(jobType) {
+  try {
+    await api("/api/jobs/start", { method: "POST", body: JSON.stringify({ job_type: jobType }) });
+    await refreshPipeline(true);
+    toast(`${jobType === "premarket" ? "盘前数据更新" : jobType === "indexes" ? "指数" : jobType === "industry" ? "行业" : "海外"}后台任务已启动`);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function stopJob() {
+  const id = $("#stop-job").dataset.jobId;
+  if (!id) return;
+  try {
+    await api(`/api/jobs/${id}/cancel`, { method: "POST", body: "{}" });
+    await refreshPipeline(true);
+    toast("停止请求已提交，将在当前批次结束后生效");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function saveEastmoneyKey() {
+  const key = $("#eastmoney-key").value.trim();
+  if (!key) return toast("请输入东方财富 API Key", true);
+  try {
+    await api("/api/datasources/eastmoney/key", { method: "POST", body: JSON.stringify({ api_key: key }) });
+    $("#eastmoney-key").value = "";
+    state.datasources.eastmoney = { key_present: true };
+    renderDataSource();
+    toast("数据密钥已保存到 Keychain");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function deleteEastmoneyKey() {
+  try {
+    await api("/api/datasources/eastmoney/key", { method:'DELETE' });
+    state.datasources.eastmoney = { key_present: false };
+    renderDataSource();
+    toast("数据密钥已从 Keychain 删除");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function renderReports() {
+  const q = ($("#report-search")?.value || "").trim().toLowerCase();
+  const frequency = $("#report-frequency")?.value || "";
+  const list = state.reports.filter((report) => {
+    const haystack = [report.title, report.report_date, report.source, report.analysis_mode, report.summary].join(" ").toLowerCase();
+    return (!q || haystack.includes(q)) && (!frequency || report.frequency === frequency);
+  });
+  $("#report-count").textContent = list.length;
+  $("#report-list").innerHTML = list.map((report) => `
+    <div class="report-item ${state.activeReport === report.id ? "active" : ""}" data-id="${report.id}">
+      <div class="date">${esc(formatReportTime(report.generated_at || report.report_date))}</div>
+      <h3>${esc(report.title)}</h3>
+      <div class="meta"><span>${report.frequency === "daily" ? "日报" : "周报"}</span><span>${esc(report.source)}</span>${report.analysis_mode ? `<span>${esc(report.analysis_mode)}</span>` : ""}</div>
+    </div>`).join("") || '<div class="empty-state"><span>没有匹配报告</span></div>';
+  $$("#report-list .report-item").forEach((item) => {
+    item.onclick = () => openReport(Number(item.dataset.id));
+  });
+}
+
+async function openReport(id) {
+  try {
+    const report = await api(`/api/reports/${id}`);
+    state.activeReport = id;
+    state.activeReportMarkdown = report.markdown_content || "";
+    renderReports();
+    $("#report-meta-info").innerHTML = `<b>${esc(formatReportTime(report.generated_at || report.report_date))}</b><span>${esc(report.frequency === "daily" ? "日报" : report.frequency === "weekly" ? "周报" : report.frequency)}</span><span>${esc(report.source)}</span><span>数据截至 ${esc(report.data_as_of || "未标注")}</span>`;
+    $("#copy-report").hidden = false;
+    $("#delete-report").hidden = false;
+    $("#delete-report").dataset.reportId = id;
+    $("#report-markdown").innerHTML = markdown(report.markdown_content);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function clearReport() {
+  state.activeReport = null;
+  state.activeReportMarkdown = "";
+  renderReports();
+  $("#report-meta-info").innerHTML = "<span>请选择一份报告</span>";
+  $("#copy-report").hidden = true;
+  $("#delete-report").hidden = true;
+  $("#delete-report").dataset.reportId = "";
+  $("#report-markdown").innerHTML = '<div class="empty-state"><b>报告会在这里展开</b><span>生成新的盘前推演，或从历史列表选择一份报告。</span></div>';
+}
+
+async function generateReport() {
+  const profile = $("#report-profile").value;
+  const button = $("#generate-report");
+  if (!profile) return toast("请选择盘前推演模型", true);
+  button.disabled = true;
+  button.textContent = "生成中…";
+  try {
+    const run = await startFreshResearch("premarket", { profile_id: profile, research_mode: "standard" }, button);
+    state.reports = await api("/api/reports");
+    state.settings.report_profile_id = profile;
+    renderReports();
+    await openReport(Number(run.report_id));
+    toast(run.status === "completed_with_gaps" ? "盘前推演已生成，部分数据缺口已在报告中标注" : "盘前推演已生成并保存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "重新采集并生成盘前推演";
+  }
+}
+
+async function deleteReport() {
+  const id = Number($("#delete-report").dataset.reportId);
+  if (!id) return;
+  if (!window.confirm("删除后报告将移入本地回收目录，确定继续吗？")) return;
+  try {
+    const result = await api(`/api/reports/${id}`, { method:'DELETE' });
+    state.reports = result.reports;
+    const next = state.reports[0];
+    if (next) await openReport(next.id);
+    else clearReport();
+    toast("报告已移入本地回收目录");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function renderStockReports() {
+  const q = ($("#stock-search")?.value || "").trim().toLowerCase();
+  const list = (state.stock_reports || []).filter((report) => {
+    if (!q) return true;
+    return `${report.stock_name || ""} ${report.stock_code || ""} ${report.model_name || ""}`.toLowerCase().includes(q);
+  });
+  $("#stock-report-count").textContent = list.length;
+  $("#stock-report-list").innerHTML = list.map((report) => {
+    const reportChars = Number(report.report_chars || 0);
+    const maybeIncomplete = reportChars > 0 && reportChars < 4000;
+    const warnings = Array.isArray(report.quality_warnings) ? report.quality_warnings : [];
+    const quality = maybeIncomplete ? '<span class="warn">可能不完整</span>' : "";
+    const warning = warnings.length ? `<span class="warn">${esc(warnings[0])}</span>` : quality;
+    return `
+      <div class="report-item ${state.activeStockReport === report.id ? "active" : ""}" data-id="${esc(report.id)}">
+        <div class="date">${esc(formatReportTime(report.created_at || report.report_date))}</div>
+        <h3>${esc(report.stock_name)}（${esc(report.stock_code)}）</h3>
+        <div class="meta"><span>${esc(report.research_mode || "旧版个股")}</span>${report.model_name ? `<span>${esc(report.model_name)}</span>` : ""}${reportChars ? `<span>${reportChars}字</span>` : ""}${warning}</div>
+      </div>`;
+  }).join("") || '<div class="empty-state"><span>还没有匹配的个股报告</span></div>';
+  $$("#stock-report-list .report-item").forEach((item) => {
+    item.onclick = () => openStockReport(item.dataset.id);
+  });
+}
+
+async function openStockReport(id) {
+  try {
+    const report = await api(`/api/stocks/reports/${id}`);
+    state.activeStockReport = id;
+    state.activeStockMarkdown = report.report_markdown || "";
+    renderStockReports();
+    const researchMode = report.report_json?.research_mode || "旧版个股";
+    $("#stock-meta-info").innerHTML = `<b>${esc(report.stock_name)}（${esc(report.stock_code)}）</b><span>${esc(formatReportTime(report.created_at))}</span><span>${esc(researchMode)}</span>${report.model_name ? `<span>${esc(report.model_name)}</span>` : ""}`;
+    $("#copy-stock-report").hidden = false;
+    $("#stock-markdown").innerHTML = markdown(report.report_markdown);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function generateStockReport() {
+  const stockCode = $("#stock-code").value.trim();
+  const profile = $("#stock-profile").value;
+  const readerProfile = $("#stock-reader-profile").value;
+  const documentMode = $("#stock-document-mode").value;
+  const researchMode = $("#stock-research-mode").value;
+  const focus = $("#stock-focus").value.trim();
+  const button = $("#generate-stock-report");
+  if (!stockCode) return toast("请输入股票代码（支持 6 位 A股或港股如 02509.HK）", true);
+  if (!profile) return toast("请选择个股分析模型", true);
+  button.disabled = true;
+  button.textContent = "生成中…";
+  try {
+    const run = await startFreshResearch("stock", {
+      stock_code: stockCode,
+      profile_id: profile,
+      reader_profile_id: readerProfile,
+      document_mode: documentMode,
+      research_mode: researchMode,
+      focus,
+    }, button);
+    state.stock_reports = await api("/api/stocks/reports");
+    renderStockReports();
+    await openStockReport(run.report_id);
+    toast(run.status === "completed_with_gaps" ? "个股研究已生成，数据缺口已明确标注" : "个股基本面研究已生成并保存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "重新采集并生成个股研究";
+  }
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function uploadStockDocument() {
+  const stockCode = $("#stock-code").value.trim();
+  const files = Array.from($("#stock-document-file").files || []);
+  const button = $("#upload-stock-document");
+  if (!stockCode) return toast("请先填写股票代码", true);
+  if (!files.length) return toast("请选择要上传的年报/季报/公告文件", true);
+  button.disabled = true;
+  button.textContent = "上传中…";
+  $("#stock-upload-status").textContent = "正在写入本地一级来源缓存…";
+  try {
+    const warnings = [];
+    let totalChars = 0;
+    let cacheCount = 0;
+    for (const file of files) {
+      $("#stock-upload-status").textContent = `正在上传 ${file.name}（${files.indexOf(file) + 1}/${files.length}）…`;
+      const contentBase64 = arrayBufferToBase64(await file.arrayBuffer());
+      const result = await api("/api/stocks/documents/upload", {
+        method: "POST",
+        body: JSON.stringify({
+          stock_code: stockCode,
+          filename: file.name,
+          title: file.name,
+          content_base64: contentBase64,
+        }),
+      });
+      totalChars += result.extracted_chars || 0;
+      cacheCount = result.cache?.text_file_count || cacheCount;
+      if (result.warnings?.length) warnings.push(`${file.name}: ${result.warnings.join("；")}`);
+    }
+    const warning = warnings.length ? `；提示：${warnings.join("；")}` : "";
+    $("#stock-upload-status").textContent = `已上传 ${files.length} 个文件，当前本地文本材料 ${cacheCount} 份，本次合计提取 ${totalChars} 字${warning}`;
+    toast(`已上传 ${files.length} 个一级来源文件，后续个股分析会自动读取`);
+  } catch (error) {
+    $("#stock-upload-status").textContent = error.message;
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "上传到本地一级来源缓存";
+  }
+}
+
+function mdCell(value = "") {
+  return String(value ?? "").replace(/\r?\n/g, " ").replace(/\|/g, "｜").trim();
+}
+
+function renderIndustryReports() {
+  const q = ($("#industry-search")?.value || "").trim().toLowerCase();
+  const list = (state.industry_reports || []).filter((report) => {
+    if (!q) return true;
+    return `${report.report_title || ""} ${report.chain_name || ""} ${report.model_name || ""}`.toLowerCase().includes(q);
+  });
+  $("#industry-report-count").textContent = list.length;
+  $("#industry-report-list").innerHTML = list.map((report) => `
+    <div class="report-item ${state.activeIndustryReport === report.id ? "active" : ""}" data-id="${esc(report.id)}">
+      <div class="date">${esc(formatReportTime(report.created_at || report.report_date))}</div>
+      <h3>${esc(report.report_title || report.chain_name)}</h3>
+      <div class="meta"><span>${esc(report.chain_name || "")}</span>${report.model_name ? `<span>${esc(report.model_name)}</span>` : ""}${report.prompt_version ? `<span>${esc(report.prompt_version)}</span>` : ""}</div>
+    </div>`).join("") || '<div class="empty-state"><span>还没有匹配的产业链报告</span></div>';
+  $$("#industry-report-list .report-item").forEach((item) => {
+    item.onclick = () => openIndustryReport(item.dataset.id);
+  });
+}
+
+function industryNodesMarkdown(nodes = []) {
+  if (!nodes.length) return "";
+  const rows = nodes.map((node) => `| ${mdCell(node.node_type)} | ${mdCell(node.node_name)} | ${mdCell(node.description)} | ${mdCell(node.confidence)} |`).join("\n");
+  return `\n\n## 产业链节点\n\n| 类型 | 节点 | 说明 | 置信度 |\n| --- | --- | --- | --- |\n${rows}`;
+}
+
+async function openIndustryReport(id) {
+  try {
+    const report = await api(`/api/industry/reports/${id}`);
+    state.activeIndustryReport = id;
+    const fullMarkdown = `${report.report_markdown || ""}${industryNodesMarkdown(report.nodes || [])}`;
+    state.activeIndustryMarkdown = fullMarkdown;
+    renderIndustryReports();
+    $("#industry-meta-info").innerHTML = `<b>${esc(report.chain_name)}</b><span>${esc(formatReportTime(report.created_at))}</span>${report.model_name ? `<span>${esc(report.model_name)}</span>` : ""}`;
+    $("#copy-industry-report").hidden = false;
+    $("#industry-markdown").innerHTML = markdown(fullMarkdown);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function generateIndustryReport() {
+  const chainName = $("#chain-name").value.trim();
+  const depth = $("#chain-depth").value;
+  const profile = $("#industry-profile").value;
+  const focus = $("#chain-focus").value.trim();
+  const button = $("#generate-industry-report");
+  if (!chainName) return toast("请输入产业链名称", true);
+  if (!profile) return toast("请选择产业链研究模型", true);
+  button.disabled = true;
+  button.textContent = "生成中…";
+  try {
+    const run = await startFreshResearch("industry", { chain_name: chainName, depth, profile_id: profile, focus }, button);
+    state.industry_reports = await api("/api/industry/reports");
+    renderIndustryReports();
+    await openIndustryReport(run.report_id);
+    toast(run.status === "completed_with_gaps" ? "产业链研究已生成，数据缺口已明确标注" : "产业链研究已生成并保存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "重新采集并生成产业链研究";
+  }
+}
+
+function actionName(action = "") {
+  return ({ buy: "买入", sell: "卖出", add: "加仓", reduce: "减仓" }[action] || action || "交易");
+}
+
+function ratioText(value) {
+  if (value === null || value === undefined || value === "") return "未填";
+  const number = Number(value);
+  if (!Number.isFinite(number)) return String(value);
+  return `${(number * 100).toFixed(2)}%`;
+}
+
+function syncAttributionForTrade(tradeId) {
+  if (!tradeId) return;
+  const latest = (state.attributions || []).find((review) => review.trade_record_id === tradeId);
+  if (latest) {
+    openAttribution(latest.id);
+  } else {
+    state.activeAttribution = null;
+    $("#attribution-markdown").innerHTML = '<div class="empty-state"><b>该笔交易尚未生成归因复盘</b><span>填写上方当前价格与基准/行业收益后点击“生成归因复盘”。</span></div>';
+  }
+}
+
+function renderAttributionView() {
+  const trades = state.trades || [];
+  const attributions = state.attributions || [];
+  const prevSelected = $("#attribution-trade").value;
+  $("#attribution-count").textContent = attributions.length;
+  $("#attribution-trade").innerHTML = trades.map((trade) => `
+    <option value="${esc(trade.id)}">${esc(trade.trade_date)} · ${esc(trade.stock_name)}（${esc(trade.stock_code)}）· ${esc(actionName(trade.action))}</option>
+  `).join("") || '<option value="">暂无交易记录</option>';
+  if (prevSelected && trades.some((trade) => trade.id === prevSelected)) {
+    $("#attribution-trade").value = prevSelected;
+  }
+  $("#trade-list").innerHTML = trades.map((trade) => {
+    const related = attributions.filter((item) => item.trade_record_id === trade.id);
+    const latest = related[0];
+    return `
+      <article class="idea-card" data-trade-id="${esc(trade.id)}">
+        <div class="idea-top"><h3>${esc(trade.stock_name)}（${esc(trade.stock_code)}）</h3><span class="tag">${esc(actionName(trade.action))}</span></div>
+        <p>${esc(trade.trade_date)}｜${Number(trade.price || 0).toFixed(2)} × ${Number(trade.quantity || 0).toFixed(0)}｜成本 ${Number(trade.amount || 0).toFixed(2)}</p>
+        <p>${esc(trade.trade_reason || trade.thesis || "未填写交易理由")}</p>
+        <div class="idea-foot">${related.length ? `已复盘 ${related.length} 次｜最近收益 ${ratioText(latest.pnl_pct)}` : "尚未生成归因复盘"}</div>
+      </article>`;
+  }).join("") || '<div class="empty-state"><b>还没有交易记录</b><span>先在左侧保存一笔交易，再做归因。</span></div>';
+  $$("#trade-list .idea-card").forEach((item) => {
+    item.onclick = () => {
+      $("#attribution-trade").value = item.dataset.tradeId;
+      syncAttributionForTrade(item.dataset.tradeId);
+    };
+  });
+}
+
+function openAttribution(id) {
+  const review = (state.attributions || []).find((item) => item.id === id);
+  if (!review) return;
+  state.activeAttribution = id;
+  const header = [
+    `# ${review.stock_name || ""}（${review.stock_code || ""}）归因复盘`,
+    "",
+    "| 指标 | 数值 |",
+    "| --- | --- |",
+    `| 当前价格 | ${review.current_price ?? "未填"} |`,
+    `| 浮动盈亏 | ${Number(review.unrealized_pnl || 0).toFixed(2)} |`,
+    `| 持仓收益率 | ${ratioText(review.pnl_pct)} |`,
+    `| 相对基准超额 | ${ratioText(review.excess_return_vs_benchmark)} |`,
+    `| 相对行业超额 | ${ratioText(review.excess_return_vs_industry)} |`,
+    "",
+  ].join("\n");
+  $("#attribution-markdown").innerHTML = markdown(`${header}${review.review_conclusion || ""}`);
+}
+
+async function saveTrade() {
+  const body = {
+    trade_date: $("#trade-date").value || todayShanghaiDate(),
+    action: $("#trade-action").value,
+    stock_code: $("#trade-code").value.trim(),
+    stock_name: $("#trade-name").value.trim(),
+    price: Number($("#trade-price").value || 0),
+    quantity: Number($("#trade-quantity").value || 0),
+    fee: Number($("#trade-fee").value || 0),
+    trade_reason: $("#trade-reason").value.trim(),
+    thesis: $("#trade-thesis").value.trim(),
+  };
+  if (!body.stock_code) return toast("请输入股票代码", true);
+  if (!body.price || !body.quantity) return toast("请填写成交价格和数量", true);
+  const button = $("#save-trade");
+  button.disabled = true;
+  button.textContent = "保存中…";
+  try {
+    const result = await api("/api/attribution/trades", { method: "POST", body: JSON.stringify(body) });
+    state.trades = result.trades || [];
+    renderAttributionView();
+    $("#attribution-trade").value = result.trade.id;
+    syncAttributionForTrade(result.trade.id);
+    toast("交易已保存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "保存交易";
+  }
+}
+
+async function generateAttribution() {
+  const tradeId = $("#attribution-trade").value;
+  const profile = $("#attribution-profile").value;
+  const body = {
+    trade_id: tradeId,
+    profile_id: profile,
+    current_price: Number($("#attribution-current-price").value || 0),
+    benchmark_return: $("#attribution-benchmark").value,
+    industry_return: $("#attribution-industry-return").value,
+    plan_followed: $("#attribution-plan-followed").value === "true",
+  };
+  if (!tradeId) return toast("请选择交易记录", true);
+  if (!profile) return toast("请选择归因模型", true);
+  if (!body.current_price) return toast("请填写当前价格", true);
+  const button = $("#generate-attribution");
+  button.disabled = true;
+  button.textContent = "生成中…";
+  try {
+    const result = await api("/api/attribution/reviews/generate", { method: "POST", body: JSON.stringify(body) });
+    state.attributions = result.attributions || [];
+    renderAttributionView();
+    $("#attribution-trade").value = tradeId;
+    openAttribution(result.review.id);
+    toast("归因复盘已生成并保存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "生成归因复盘";
+  }
+}
+
+function updateProfileEngine() {
+  const style = $("#profile-style").value;
+  const isLocalCli = style === "codex_cli" || style === "agy_cli";
+  const current = state.profiles.find((item) => item.id === $("#profile-id").value);
+  const hasSavedKey = !!(current && current.key_present);
+  $("#profile-base").required = !isLocalCli;
+  $("#profile-model").required = !isLocalCli;
+  $("#profile-key").disabled = isLocalCli;
+  if (style === "agy_cli") {
+    $("#profile-provider").value = "agy_cli";
+    $("#profile-model").placeholder = "例如 gemini-4-neon-high（留空用默认）";
+    $("#key-status").textContent = "使用本机 Antigravity 登录账户；不需要 API Key";
+    $("#delete-key").style.visibility = "hidden";
+  } else if (style === "codex_cli") {
+    $("#profile-provider").value = "codex_cli";
+    $("#profile-model").placeholder = "留空使用 Codex 默认模型";
+    $("#key-status").textContent = "使用本机 Codex 登录账户；不需要 API Key";
+    $("#delete-key").style.visibility = "hidden";
+  } else {
+    if (["codex_cli", "agy_cli"].includes($("#profile-provider").value)) $("#profile-provider").value = "openai";
+    $("#profile-model").placeholder = "gpt-5.5 / gemini-2.5-pro 或其他模型";
+    $("#key-status").textContent = hasSavedKey ? "已保存在 Keychain" : "尚未保存";
+    $("#delete-key").style.visibility = hasSavedKey ? "visible" : "hidden";
+  }
+}
+
+function renderProfiles() {
+  const enabled = state.profiles.filter((profile) => profile.enabled);
+  const options = enabled.map((profile) => `<option value="${esc(profile.id)}">${esc(profile.name)}${profile.model ? ` · ${esc(profile.model)}` : ""}</option>`).join("");
+  const chatSelected = $("#chat-profile").value;
+  const reportSelected = $("#report-profile").value || state.settings.report_profile_id || "agy-local";
+  const ovSelected = $("#ov-profile")?.value || "agy-local";
+  const stockSelected = $("#stock-profile").value || reportSelected;
+  const stockReaderSelected = $("#stock-reader-profile").value || stockSelected || reportSelected;
+  const industrySelected = $("#industry-profile").value || reportSelected;
+  const attributionSelected = $("#attribution-profile").value || reportSelected;
+  const sessionProfile = $("#research-session-profile").value || "agy-local";
+  $("#research-session-profile").innerHTML = options;
+  if (enabled.some((p) => p.id === sessionProfile)) $("#research-session-profile").value = sessionProfile;
+  if ($("#ov-profile")) {
+    $("#ov-profile").innerHTML = options;
+    if (enabled.some((p) => p.id === ovSelected)) $("#ov-profile").value = ovSelected;
+  }
+  $("#chat-profile").innerHTML = options;
+  $("#report-profile").innerHTML = options;
+  $("#stock-reader-profile").innerHTML = options;
+  $("#stock-profile").innerHTML = options;
+  $("#industry-profile").innerHTML = options;
+  $("#attribution-profile").innerHTML = options;
+  if (enabled.some((profile) => profile.id === chatSelected)) $("#chat-profile").value = chatSelected;
+  if (enabled.some((profile) => profile.id === reportSelected)) $("#report-profile").value = reportSelected;
+  if (enabled.some((profile) => profile.id === stockReaderSelected)) $("#stock-reader-profile").value = stockReaderSelected;
+  if (enabled.some((profile) => profile.id === stockSelected)) $("#stock-profile").value = stockSelected;
+  if (enabled.some((profile) => profile.id === industrySelected)) $("#industry-profile").value = industrySelected;
+  if (enabled.some((profile) => profile.id === attributionSelected)) $("#attribution-profile").value = attributionSelected;
+  $("#profile-list").innerHTML = state.profiles.map((profile) => {
+    const isLocal = profile.api_style === "codex_cli" || profile.api_style === "agy_cli";
+    const statusText = isLocal ? "● 本机账户" : profile.key_present ? "● 已配置" : "○ 无密钥";
+    return `
+      <div class="profile-card ${state.activeProfile === profile.id ? "active" : ""}" data-id="${esc(profile.id)}">
+        <div><b>${esc(profile.name)}</b><small>${esc(profile.model || "默认模型")} · ${esc(profile.api_style)}</small></div>
+        <span class="key-indicator ${profile.key_present || isLocal ? "ready" : ""}">${statusText}</span>
+      </div>`;
+  }).join("");
+  $$(".profile-card").forEach((item) => { item.onclick = () => selectProfile(item.dataset.id); });
+  if (!state.activeProfile && state.profiles.length) selectProfile(state.profiles[0].id);
+}
+
+function selectProfile(id) {
+  state.activeProfile = id;
+  const profile = state.profiles.find((item) => item.id === id);
+  if (!profile) return;
+  $("#profile-form-title").textContent = `编辑模型 · ${profile.name}`;
+  $("#profile-id").value = profile.id;
+  $("#profile-name").value = profile.name;
+  $("#profile-provider").value = profile.provider_type;
+  $("#profile-base").value = profile.base_url;
+  $("#profile-model").value = profile.model;
+  $("#profile-style").value = profile.api_style;
+  $("#profile-temperature").value = profile.temperature;
+  $("#profile-context-tokens").value = profile.context_tokens || 64000;
+  $("#profile-output-chars").value = profile.output_char_budget ?? 50000;
+  $("#profile-tokens").value = profile.max_tokens;
+  $("#profile-timeout").value = profile.timeout || 120;
+  $("#profile-enabled").checked = !!profile.enabled;
+  $("#profile-key").value = "";
+  updateProfileEngine();
+  renderProfilesActive();
+}
+
+function renderProfilesActive() {
+  $$(".profile-card").forEach((item) => item.classList.toggle("active", item.dataset.id === state.activeProfile));
+}
+
+function renderConversations() {
+  $("#conversation-list").innerHTML = state.conversations.map((conversation) => `
+    <div class="conversation-item ${state.activeConversation === conversation.id ? "active" : ""}" data-id="${conversation.id}">
+      ${esc(conversation.title)}<small>${conversation.message_count || 0} 条消息 · ${esc((conversation.updated_at || "").slice(0, 10))}</small>
+    </div>`).join("") || '<div class="empty-state"><span>还没有对话</span></div>';
+  $$(".conversation-item").forEach((item) => { item.onclick = () => openConversation(item.dataset.id); });
+}
+
+async function openConversation(id) {
+  state.activeConversation = id;
+  const conversation = state.conversations.find((item) => item.id === id);
+  $("#chat-title").textContent = conversation?.title || "临时对话";
+  renderConversations();
+  try {
+    const messages = await api(`/api/conversations/${id}/messages`);
+    renderMessages(messages);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function renderMessages(messages) {
+  $("#messages").innerHTML = messages.length
+    ? messages.map((message) => `<div class="message ${message.role}"><div class="bubble markdown">${markdown(message.content)}</div></div>`).join("")
+    : '<div class="empty-state"><b>开始一段临时研究对话</b><span>系统会自动带入最近报告与有效观点，并要求给出可证伪条件。</span></div>';
+  $("#messages").scrollTop = $("#messages").scrollHeight;
+}
+
+async function sendChat() {
+  const content = $("#chat-input").value.trim();
+  const profile = $("#chat-profile").value;
+  if (!content) return;
+  if (!profile) return toast("请选择对话模型", true);
+  const button = $("#send-chat");
+  button.disabled = true;
+  button.textContent = "思考中…";
+  try {
+    const result = await api("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({ content, profile_id: profile, conversation_id: state.activeConversation, save_as_idea: $("#save-as-idea").checked }),
+    });
+    state.activeConversation = result.conversation_id;
+    $("#chat-input").value = "";
+    $("#save-as-idea").checked = false;
+    state.conversations = await api("/api/conversations");
+    renderConversations();
+    await openConversation(result.conversation_id);
+    if (result.idea) {
+      state.ideas = await api("/api/ideas");
+      renderIdeas();
+      toast("回答完成，观点已沉淀");
+    } else {
+      toast("回答完成");
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.innerHTML = "发送 <span>↗</span>";
+  }
+}
+
+function renderIdeas() {
+  $("#idea-count").textContent = state.ideas.length;
+  $("#idea-list").innerHTML = state.ideas.map((idea) => `
+    <article class="idea-card">
+      <div class="idea-top"><h3>${esc(idea.title)}</h3><span class="tag">${esc(idea.status)}</span></div>
+      <p>${esc(idea.content)}</p>
+      <div>${(idea.tags || []).map((tag) => `<span class="tag">${esc(tag)}</span>`).join("")}</div>
+      <div class="idea-foot">确信度 ${idea.conviction}/5 · ${esc(idea.time_horizon)} · ${esc((idea.updated_at || "").slice(0, 10))}</div>
+    </article>`).join("") || '<div class="empty-state"><b>观点会在这里积累</b><span>它们会进入后续模型对话，但始终被视为等待验证的假设。</span></div>';
+}
+
+async function saveIdea() {
+  const body = {
+    title: $("#idea-title").value.trim(),
+    content: $("#idea-content").value.trim(),
+    tags: $("#idea-tags").value,
+    conviction: Number($("#idea-conviction").value),
+    time_horizon: $("#idea-horizon").value,
+  };
+  if (!body.title || !body.content) return toast("请填写标题和内容", true);
+  try {
+    await api("/api/ideas", { method: "POST", body: JSON.stringify(body) });
+    state.ideas = await api("/api/ideas");
+    renderIdeas();
+    $("#idea-title").value = "";
+    $("#idea-content").value = "";
+    $("#idea-tags").value = "";
+    toast("观点已进入研究记忆");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function saveProfile(event) {
+  event.preventDefault();
+  const id = $("#profile-id").value;
+  const body = {
+    id,
+    name: $("#profile-name").value,
+    provider_type: $("#profile-provider").value,
+    base_url: $("#profile-base").value,
+    model: $("#profile-model").value,
+    api_style: $("#profile-style").value,
+    temperature: Number($("#profile-temperature").value),
+    context_tokens: Number($("#profile-context-tokens").value),
+    output_char_budget: Number($("#profile-output-chars").value),
+    max_tokens: Number($("#profile-tokens").value),
+    timeout: Number($("#profile-timeout").value),
+    enabled: $("#profile-enabled").checked,
+  };
+  try {
+    const profile = await api(id ? `/api/profiles/${id}` : "/api/profiles", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
+    const key = ["codex_cli", "agy_cli"].includes(body.api_style) ? "" : $("#profile-key").value.trim();
+    if (key) await api(`/api/profiles/${profile.id}/key`, { method: "POST", body: JSON.stringify({ api_key: key }) });
+    state.profiles = await api("/api/profiles");
+    state.activeProfile = profile.id;
+    renderProfiles();
+    selectProfile(profile.id);
+    toast(key ? "模型配置和密钥已保存" : "模型配置已保存");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function deleteKey() {
+  const id = $("#profile-id").value;
+  if (!id) return;
+  try {
+    await api(`/api/profiles/${id}/key`, { method:'DELETE' });
+    state.profiles = await api("/api/profiles");
+    renderProfiles();
+    selectProfile(id);
+    toast("密钥已从 Keychain 删除");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function newProfile() {
+  state.activeProfile = null;
+  $("#profile-form-title").textContent = "新增模型";
+  $("#profile-form").reset();
+  $("#profile-id").value = "";
+  $("#profile-style").value = "openai_chat";
+  $("#profile-provider").value = "openai";
+  $("#profile-temperature").value = 0.3;
+  $("#profile-context-tokens").value = 64000;
+  $("#profile-output-chars").value = 50000;
+  $("#profile-tokens").value = 6000;
+  $("#profile-timeout").value = 120;
+  $("#profile-enabled").checked = true;
+  $("#profile-key").value = "";
+  updateProfileEngine();
+  renderProfilesActive();
+}
+
+function renderResearchSessions() {
+  $("#research-session-select").innerHTML = '<option value="">选择会话</option>' +
+    state.research_sessions.map((s) => `<option value="${esc(s.id)}">${esc(s.title)} · ${esc(s.subject)}</option>`).join("");
+  $("#research-session-select").value = state.activeResearchSession?.id || "";
+}
+
+async function openResearchSession(id) {
+  if (!id) return;
+  const session = await api(`/api/research-sessions/${id}`);
+  state.activeResearchSession = session;
+  $("#research-session-heading").textContent = `${session.title} · ${session.subject}`;
+  $("#research-session-module").value = session.module;
+  $("#research-session-subject").value = session.subject;
+  $("#research-session-title").value = session.title;
+  $("#research-session-questions").value = (session.questions || []).map((q) => q.text).join("\n");
+  $("#research-session-messages").innerHTML = (session.messages || []).map((m) =>
+    `<div class="session-message ${m.role === "user" ? "user" : "assistant"}"><b>${m.role === "user" ? "你的问题与补充" : "研究回复"}</b>${markdown(m.content)}</div>`).join("") || '<div class="empty-state"><b>会话已就绪</b><span>现在可以提出问题并逐轮完善研究。</span></div>';
+  const memory = session.memory || {};
+  $("#research-memory-status").textContent = memory.revision
+    ? `记忆版本 ${memory.revision} · ${memory.updated_at} · ${memory.kind === "summary" ? "已整理并保存" : "讨论已备份，记忆整理未完成"}`
+    : "首次研究；每轮回复完成后自动整理并保存";
+  const labels = { focus: "长期关注", hypotheses: "待验证假设", assessments: "历史分析判断", evidence: "引用证据（仍需核验）", unresolved: "未解决问题", next_steps: "下一步" };
+  const summaryObj = (memory.summary && typeof memory.summary === "object") ? memory.summary : {};
+  const summaryText = Object.entries(summaryObj).map(([k, v]) => {
+    const items = Array.isArray(v) ? v : (v ? [String(v)] : []);
+    return `${labels[k] || k}：\n${items.map((x) => `• ${x}`).join("\n")}`;
+  }).join("\n\n");
+  $("#research-memory-content").textContent = summaryText + (memory.pending_turns?.length ? `\n\n另有 ${memory.pending_turns.length} 轮原始讨论待整理，下次对话会读取。` : "");
+  renderResearchSessions();
+}
+
+async function saveResearchQuestions() {
+  const s = state.activeResearchSession;
+  if (!s) throw new Error("请先建立或选择研究会话");
+  const questions = $("#research-session-questions").value.split("\n").map((q) => q.trim()).filter(Boolean);
+  await api(`/api/research-sessions/${s.id}`, { method: "PUT", body: JSON.stringify({ questions }) });
+}
+
+async function sessionAction(button, action) {
+  if (button.disabled) return;
+  const originalText = button.textContent;
+  button.disabled = true;
+  try {
+    await action();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
+  }
+}
+
+async function sendResearchSessionMessage() {
+  await sessionAction($("#research-session-send"), async () => {
+    await saveResearchQuestions();
+    const s = state.activeResearchSession;
+    const content = $("#research-session-input").value.trim();
+    if (!content) throw new Error("请输入研究问题");
+    await api(`/api/research-sessions/${s.id}/chat`, {
+      method: "POST",
+      body: JSON.stringify({
+        content,
+        profile_id: $("#research-session-profile").value,
+        include_as_question: $("#research-session-include").checked,
+      }),
+    });
+    $("#research-session-input").value = "";
+    await openResearchSession(s.id);
+  });
+}
+
+function bindEvents() {
+  $$(".nav-item").forEach((item) => { item.onclick = () => switchView(item.dataset.view); });
+  window.addEventListener("hashchange", () => {
+    const hash = window.location.hash.replace(/^#/, "");
+    if (viewMeta[hash]) switchView(hash, false);
+  });
+
+  $("#report-search").oninput = renderReports;
+  $("#report-frequency").onchange = renderReports;
+  $("#stock-search").oninput = renderStockReports;
+  $("#industry-search").oninput = renderIndustryReports;
+
+  $("#sync-reports").onclick = async () => {
+    try {
+      const result = await api("/api/reports/sync", { method: "POST", body: "{}" });
+      state.reports = result.reports;
+      renderReports();
+      toast(`已同步：新增 ${result.result.imported}，更新 ${result.result.updated}`);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  };
+
+  $("#generate-report").onclick = generateReport;
+  $("#open-etf-window").onclick = () => window.open(state.etfUrl, "_blank", "noopener,noreferrer");
+  $("#retry-etf-panel").onclick = () => ensureEtfPanel(true);
+  $("#ov-refresh").onclick = () => loadOverview(true);
+  $("#ov-synthesize").onclick = synthesizeOverview;
+  $("#ov-copy-synth").onclick = () => copyMarkdown(state.activeSynthMarkdown, "综合研判");
+  $("#ov-jump-etf").onclick = () => switchView("etf");
+  $("#ov-synth-history").onchange = (event) => {
+    const found = (state.overview?.syntheses || []).find((s) => s.id === event.target.value);
+    if (found) renderOverviewSynthesis(found);
+  };
+  $("#ov-toggle-cat-form").onclick = () => {
+    const f = $("#ov-cat-form");
+    f.hidden = !f.hidden;
+    if (!f.hidden && !$("#cat-date").value) $("#cat-date").value = todayShanghaiDate();
+  };
+  $("#ov-cat-form").onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      const res = await api("/api/catalysts", {
+        method: "POST",
+        body: JSON.stringify({
+          event_date: $("#cat-date").value,
+          category: $("#cat-category").value,
+          stock_code: $("#cat-code").value.trim(),
+          stock_name: $("#cat-name").value.trim(),
+          title: $("#cat-title").value.trim(),
+          impact: $("#cat-impact").value,
+          verification_note: $("#cat-note").value.trim(),
+        }),
+      });
+      if (state.overview) state.overview.catalysts = res.catalysts;
+      renderOverviewCatalysts(res.catalysts);
+      $("#ov-cat-form").reset();
+      $("#ov-cat-form").hidden = true;
+      toast("催化剂节点已保存");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  $("#ov-toggle-wl-form").onclick = () => { $("#ov-wl-form").hidden = !$("#ov-wl-form").hidden; };
+  $("#ov-wl-form").onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/watchlist", {
+        method: "POST",
+        body: JSON.stringify({
+          stock_code: $("#wl-code").value.trim(),
+          stock_name: $("#wl-name").value.trim(),
+          portfolio_role: $("#wl-role").value,
+          target_weight_pct: Number($("#wl-weight").value || 0),
+          factor_tag: $("#wl-factor").value.trim(),
+          valuation_zone: $("#wl-val").value.trim(),
+          core_thesis: $("#wl-thesis").value.trim(),
+          invalidation_line: $("#wl-invalid").value.trim(),
+        }),
+      });
+      $("#ov-wl-form").reset();
+      $("#ov-wl-form").hidden = true;
+      await loadOverview(false);
+      toast("观察池标的已保存并重新体检");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  $("#copy-report").onclick = () => copyMarkdown(state.activeReportMarkdown, "盘前报告");
+  $("#delete-report").onclick = deleteReport;
+  $("#generate-stock-report").onclick = generateStockReport;
+  $("#copy-stock-report").onclick = () => copyMarkdown(state.activeStockMarkdown, "个股报告");
+  $("#upload-stock-document").onclick = uploadStockDocument;
+  $("#generate-industry-report").onclick = generateIndustryReport;
+  $("#copy-industry-report").onclick = () => copyMarkdown(state.activeIndustryMarkdown, "产业链报告");
+  $("#save-trade").onclick = saveTrade;
+  $("#generate-attribution").onclick = generateAttribution;
+  $("#attribution-trade").onchange = (event) => syncAttributionForTrade(event.target.value);
+
+  $("#run-premarket").onclick = () => startJob("premarket");
+  $("#run-indexes").onclick = () => startJob("indexes");
+  $("#run-industry").onclick = () => startJob("industry");
+  $("#run-overseas").onclick = () => startJob("overseas");
+  $("#stop-job").onclick = stopJob;
+
+  $("#new-conversation").onclick = () => {
+    state.activeConversation = null;
+    $("#chat-title").textContent = "新的临时对话";
+    renderConversations();
+    renderMessages([]);
+  };
+  $("#send-chat").onclick = sendChat;
+  $("#chat-input").onkeydown = (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) sendChat();
+  };
+  $("#save-idea").onclick = saveIdea;
+
+  $("#profile-form").onsubmit = saveProfile;
+  $("#profile-style").addEventListener("change", updateProfileEngine);
+  $("#delete-key").onclick = deleteKey;
+  $("#new-profile").onclick = newProfile;
+  $("#save-eastmoney-key").onclick = saveEastmoneyKey;
+  $("#delete-eastmoney-key").onclick = deleteEastmoneyKey;
+
+  $("#research-session-select").onchange = (e) => openResearchSession(e.target.value).catch((err) => toast(err.message, true));
+  $("#research-session-new").onclick = () => sessionAction($("#research-session-new"), async () => {
+    const session = await api("/api/research-sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        module: $("#research-session-module").value,
+        subject: $("#research-session-subject").value.trim(),
+        title: $("#research-session-title").value.trim(),
+        questions: $("#research-session-questions").value.split("\n").map((q) => q.trim()).filter(Boolean),
+      }),
+    });
+    state.research_sessions = await api("/api/research-sessions");
+    await openResearchSession(session.id);
+    toast("已打开该标的研究，历史记忆已读取");
+  });
+  $("#research-session-save").onclick = () => sessionAction($("#research-session-save"), async () => {
+    await saveResearchQuestions();
+    toast("问题清单已保存");
+  });
+  $("#research-session-send").onclick = sendResearchSessionMessage;
+  $("#research-session-input").onkeydown = (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) sendResearchSessionMessage();
+  };
+  $("#research-session-report").onclick = () => sessionAction($("#research-session-report"), async () => {
+    await saveResearchQuestions();
+    const s = state.activeResearchSession;
+    const request = { session_id: s.id, profile_id: $("#research-session-profile").value, research_mode: "unified" };
+    if (s.module === "stock") request.stock_code = s.subject;
+    else if (s.module === "industry") request.chain_name = s.subject;
+    else request.target_date = s.subject;
+    $("#research-session-report-status").textContent = "正在采集并封存资料，随后生成报告…";
+    try {
+      const run = await startFreshResearch(s.module, request, $("#research-session-report"));
+      $("#research-session-report-status").textContent = run.status === "completed_with_gaps"
+        ? "报告已生成，存在数据缺口或未回答的问题，请查阅覆盖检查。"
+        : "报告已生成并归档。";
+      await openResearchSession(s.id);
+      if (s.module === "stock") {
+        state.stock_reports = await api("/api/stocks/reports");
+        renderStockReports();
+        await openStockReport(run.report_id);
+        switchView("stocks");
+      } else if (s.module === "industry") {
+        state.industry_reports = await api("/api/industry/reports");
+        renderIndustryReports();
+        await openIndustryReport(run.report_id);
+        switchView("industry");
+      } else {
+        state.reports = await api("/api/reports");
+        renderReports();
+        await openReport(Number(run.report_id));
+        switchView("reports");
+      }
+    } catch (error) {
+      $("#research-session-report-status").textContent = `生成失败：${error.message}`;
+      throw error;
+    }
+  });
+  $("#research-session-upload").onclick = () => {
+    const s = state.activeResearchSession;
+    if (!s || s.module !== "stock") return toast("请先选择个股研究会话", true);
+    $("#stock-code").value = s.subject;
+    switchView("stocks");
+    toast("上传资料后返回研究会话继续讨论或生成报告");
+  };
+  $("#research-source-check").onclick = () => sessionAction($("#research-source-check"), async () => {
+    $("#research-source-status").textContent = "正在检查 MCP 连接…";
+    const result = await api("/api/datasources/check", { method: "POST", body: "{}" });
+    $("#research-source-status").textContent = result.map((x) => `${x.name}：${x.status}${x.detail ? `（${x.detail}）` : ""}`).join("；");
+  });
+}
+
+async function boot() {
+  bindEvents();
+  if (!$("#trade-date").value) $("#trade-date").value = todayShanghaiDate();
+  if ($("#cat-date") && !$("#cat-date").value) $("#cat-date").value = todayShanghaiDate();
+  const initialHash = window.location.hash.replace(/^#/, "");
+  if (viewMeta[initialHash]) switchView(initialHash, false);
+  else switchView("overview", false);
+  try {
+    const data = await api("/api/bootstrap");
+    Object.assign(state, data);
+    state.stock_reports = data.stock_reports || [];
+    state.industry_reports = data.industry_reports || [];
+    state.trades = data.trades || [];
+    state.attributions = data.attributions || [];
+    renderPipeline();
+    renderDataSource();
+    renderReports();
+    renderStockReports();
+    renderIndustryReports();
+    renderAttributionView();
+    renderProfiles();
+    renderResearchSessions();
+    renderConversations();
+    renderIdeas();
+    if (state.reports.length) openReport(state.reports[0].id);
+    if (state.stock_reports.length) openStockReport(state.stock_reports[0].id);
+    if (state.industry_reports.length) openIndustryReport(state.industry_reports[0].id);
+    if (state.attributions.length) openAttribution(state.attributions[0].id);
+    loadOverview(false);
+    window._pipelineTimer = setInterval(() => refreshPipeline(false), 2000);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+boot();

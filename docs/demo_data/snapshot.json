@@ -1,0 +1,211 @@
+{
+  "demo_notice": "当前为 GitHub Pages 纯静态公开演示版（脱敏示例快照，不消耗作者任何模型与数据接口流量）。请克隆仓库本地部署并配置您自己的模型 API Key 与数据源。",
+  "repo_url": "https://github.com/Nio012/jiaoyan-research-workspace",
+  "public_etf_url": "https://nio012.github.io/jiaoyan-etf-flow/",
+  "profiles": [
+    {"id": "agy-local", "name": "Antigravity 本机分析", "provider_type": "agy_cli", "api_style": "agy_cli", "base_url": "", "model": "gemini-4-neon-high", "temperature": 0.3, "context_tokens": 200000, "output_char_budget": 0, "max_tokens": 32000, "timeout": 600, "enabled": 1, "key_present": false},
+    {"id": "codex-local", "name": "Codex 本机分析", "provider_type": "codex_cli", "api_style": "codex_cli", "base_url": "", "model": "", "temperature": 0.3, "context_tokens": 200000, "output_char_budget": 0, "max_tokens": 32000, "timeout": 600, "enabled": 1, "key_present": false},
+    {"id": "gemini-api", "name": "Gemini 官方 API", "provider_type": "gemini", "api_style": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-pro", "temperature": 0.3, "context_tokens": 200000, "output_char_budget": 50000, "max_tokens": 16000, "timeout": 300, "enabled": 1, "key_present": false},
+    {"id": "deepseek", "name": "DeepSeek", "provider_type": "deepseek", "api_style": "openai_chat", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "temperature": 0.3, "context_tokens": 64000, "output_char_budget": 50000, "max_tokens": 8000, "timeout": 180, "enabled": 1, "key_present": false},
+    {"id": "openai", "name": "OpenAI", "provider_type": "openai", "api_style": "openai_responses", "base_url": "https://api.openai.com/v1", "model": "gpt-5.5", "temperature": 0.3, "context_tokens": 128000, "output_char_budget": 50000, "max_tokens": 12000, "timeout": 180, "enabled": 1, "key_present": false},
+    {"id": "dashscope", "name": "阿里百炼", "provider_type": "dashscope", "api_style": "openai_chat", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-max", "temperature": 0.3, "context_tokens": 64000, "output_char_budget": 50000, "max_tokens": 8000, "timeout": 180, "enabled": 1, "key_present": false}
+  ],
+  "reports": [
+    {
+      "id": 101,
+      "report_date": "2026-12-18",
+      "frequency": "daily",
+      "title": "A股盘前策略推演（公开演示样板 · 2026-12-18）",
+      "source": "静态演示样板",
+      "analysis_mode": "v2.0 标准框架",
+      "data_as_of": "2026-12-18 15:00（示例快照）",
+      "generated_at": "2026-12-18T08:30:00+08:00",
+      "markdown_content": "# A股盘前策略推演（公开演示样板 · 2026-12-18）\n\n> [!NOTE] 本报告为 **GitHub Pages 静态演示样板**，展示「椒盐研究」盘前推演的标准输出结构。克隆项目本地部署并填入您自己的 API Key 与数据源后，系统将基于最新行情自动生成每日报告。\n\n## 1. 核心定调与仓位风险预算\n\n- **市场状态**：国家队宽基近 20 日净申赎显著回暖 + 沪深300处于低位价格分位，量能维持 1.3 万亿上方，市场处于**左侧结构性布局窗口**。\n- **风格倾向**：短线红利防御与硬科技轮动分化，建议采用「**核心复利底仓 + 景气进攻波段**」杠铃结构，避免在单日缩量反弹中追高拥挤赛道。\n\n## 2. 指数与资金面共振观察\n\n| 观察维度 | 示例读数 | 解读与应对 |\n| --- | --- | --- |\n| 全 A 两市成交额 | 13,466 亿元 | 活跃度处于温和偏暖区，支撑结构性主线 |\n| 成长 vs 红利剪刀差 | -1.79 pp | 短期红利防御韧性占优，成长宜逢回踩低吸 |\n| 汇金十大宽基 20 日净申赎 | +1,426 亿元 | 具备左侧护盘特征，向下波动空间受托底 |\n| 行业 ETF 20 日净流入领先 | 半导体/芯片 (+24.1 亿) | 关注基本面景气与资金共振方向 |\n\n## 3. 风险与证伪条件\n\n1. 若全 A 成交额连续 5 个交易日跌破 9,000 亿元且国家队转为持续净赎回，则下调进攻仓位风险预算；\n2. 若北美云厂下修 AI 资本开支指引，需立刻复核算力链估值倍数压缩压力。\n"
+    },
+    {
+      "id": 102,
+      "report_date": "2026-12-13",
+      "frequency": "weekly",
+      "title": "A股周度复盘与下周主线推演（公开演示样板 · 2026-12-13）",
+      "source": "静态演示样板",
+      "analysis_mode": "v2.0 周度复盘",
+      "data_as_of": "2026-12-13（示例快照）",
+      "generated_at": "2026-12-13T20:00:00+08:00",
+      "markdown_content": "# A股周度复盘与下周主线推演（公开演示样板）\n\n## 本周核心结论\n\n- 宽基估值分位仍处于历史低位安全区，产业景气分化加大，需坚持「业绩兑现验证 > 叙事外推」纪律。\n- 下周重点跟踪：宏观社融/流动性数据、北美科技财报前瞻与行业 ETF 资金流向变化。\n"
+    }
+  ],
+  "stock_reports": [
+    {
+      "id": "demo-600563",
+      "stock_code": "600563.SH",
+      "stock_name": "法拉电子",
+      "report_date": "2026-12-14",
+      "created_at": "2026-12-14T15:30:00+08:00",
+      "model_name": "v2.0 框架演示样板",
+      "research_mode": "unified",
+      "report_chars": 8200,
+      "report_json": {"research_mode": "unified"},
+      "report_markdown": "# 法拉电子（600563.SH）企业基本面深度研究样板（v2.0）\n\n> [!TIP] 本页为开源演示版精简样板，完整展示「椒盐研究 v2.0 框架」的 00–08 核心分析结构。本地部署后可上传完整年报/季报 PDF 并调用您自己的推理模型生成万字深度报告。\n\n## 0. 核心结论与组合角色定位\n\n- **商业模式与估值锚**：高壁垒精密制造复利龙头 → 主估值锚为 **PE-TTM（无未来函数历史分位）+ 自由现金流收益率 + 分红率**。\n- **组合角色定位**：**核心复利底仓**（高 ROE、强现金流、低杠杆，适合在估值低分位区作为组合压舱石）。\n\n## 1. 技术演进与 TAM / SAM / SOM 三层市场空间\n\n| 空间层级 | 定义口径 | 关键驱动与约束 |\n| --- | --- | --- |\n| **TAM（全球理论空间）** | 新能源车电控 + 光风储逆变器 + 工控 + AI 服务器电源全球薄膜电容需求 | 800V 高压快充与数据中心高压直流架构提升单机价值量 |\n| **SAM（可服务市场）** | 具备高可靠性车规/工控认证门槛的中高端薄膜电容市场 | 剔除低端家电价格战市场 |\n| **SOM（稳态可获空间）** | 全球头部份额 + 设备自研工艺良率与金属化膜垂直整合优势 | 需持续跟踪新能源车整车年降与光伏周期去库存节奏 |\n\n## 2. 财务质量与真利润穿透\n\n- **真利润含金量**：经营现金流长期匹配归母净利润，剔除政府补助与非经常损益后扣非盈利质量稳定。\n- **真实净现金**：高比例类现金资产且有息负债极低，具备穿越行业资本开支低谷的强安全垫。\n- **资本配置审计**：分红连续性优异，资本开支纪律审慎，无低位稀释性融资。\n\n## 3. 估值分位、压力测试与硬证伪红线\n\n- **压力测试**：即使假设未来 2 年毛利率受上游膜料或车企年降挤压 1.5–2.0 pp，稳态自由现金流仍能提供较厚下行保护。\n- **硬证伪红线**：若连续 2 个季度扣非净利率跌破 21% 或新能源车/光伏核心客户份额出现明显流失，则重新评估复利底仓定位。\n"
+    },
+    {
+      "id": "demo-300308",
+      "stock_code": "300308.SZ",
+      "stock_name": "中际旭创",
+      "report_date": "2026-12-14",
+      "created_at": "2026-12-14T16:10:00+08:00",
+      "model_name": "v2.0 框架演示样板",
+      "research_mode": "unified",
+      "report_chars": 8600,
+      "report_json": {"research_mode": "unified"},
+      "report_markdown": "# 中际旭创（300308.SZ）企业基本面深度研究样板（v2.0）\n\n> [!IMPORTANT] 景气进攻类标的的核心研究命题不是“今年业绩好不好”，而是 **盈利兑现速度 vs. 估值倍数（PE）压缩速度的赛跑**。\n\n## 0. 核心结论与组合角色定位\n\n- **商业模式与估值锚**：全球高速光模块制造龙头（强景气周期 + 技术代际迭代）→ 主估值锚为 **Forward PE 压缩情景矩阵 + 客户 Capex 先行指标**。\n- **组合角色定位**：**景气进攻波段**（高弹性、需紧盯北美四大云厂资本开支预期差与筹码拥挤度）。\n\n## 1. 技术代际演进与产业链剪刀差\n\n- **技术路线**：800G 规模放量向 1.6T 迭代，长期关注硅光方案渗透率提升与 CPO（共封装光学）演进节奏。\n- **加权 ASP 与剪刀差**：不可仅用 1.6T 新品标价外推整体均价，需按 400G/800G/1.6T 出货结构加权，并监控上游 EML/CW 光芯片供给瓶颈。\n\n## 2. 筹码与流动性核查要点\n\n- **公募口径区分**：季报重仓与中报/年报全量口径分开核对，警惕一致预期过热与高两融杠杆拥挤。\n- **A/H 跨境融资**：关注高估值窗口跨境融资补血对产能与研发的长期正向作用。\n\n## 3. 盈利兑现 vs. PE 压缩二维压力测试（示例结构）\n\n| 情景 | 未来 12 个月盈利兑现 | 市场给予 Forward PE | 隐含回报特征 |\n| --- | --- | --- | --- |\n| 乐观情景 | 1.6T 超预期放量 + Capex 上修 | 维持中高倍数 | 戴维斯双击 |\n| 基准情景 | 业绩稳健兑现 | 估值倍数温和收敛 | 赚业绩兑现的钱 |\n| 悲观情景 | 云厂 Capex 增速显著放缓 | PE 显著压缩 | 戴维斯双杀（需严守证伪红线） |\n\n- **硬证伪红线**：北美核心云厂下修次年 AI Capex 指引，或 1.6T 份额与毛利率显著低于预期。\n"
+    },
+    {
+      "id": "demo-02509",
+      "stock_code": "02509.HK",
+      "stock_name": "荃信生物-B",
+      "report_date": "2026-12-17",
+      "created_at": "2026-12-17T12:00:00+08:00",
+      "model_name": "v2.0 框架演示样板",
+      "research_mode": "unified",
+      "report_chars": 7900,
+      "report_json": {"research_mode": "unified"},
+      "report_markdown": "# 荃信生物-B（02509.HK）18A 创新药深度研究样板（v2.0）\n\n> [!WARNING] 18A 未盈利生物科技标的严禁直接套用传统 PE/PS 倍数；必须采用 **逐管线 rNPV + 真实净现金跑道 + 港股流动性折价（20%–50%）** 联合定价。\n\n## 0. 核心结论与组合角色定位\n\n- **商业模式与估值锚**：聚焦自免领域单抗/双抗管线 + BD 授权出海 → 主估值锚为 **逐管线 rNPV + 真实净现金安全垫**。\n- **组合角色定位**：**高赔率期权卫星仓**（严控单只仓位风险预算 ≤ 10%，防范港股小盘流动性折价与临床二元风险）。\n\n## 1. TAM → SAM → SOM 三层漏斗（防理论空间虚胖）\n\n- **TAM**：国内及全球自免患者理论总数 × 生物制剂年治疗费用。\n- **SAM**：剔除医保支付能力、渗透率上限与同类靶点（IL-12/23、IL-17、TSLP、IL-4R 等）激烈竞争后的可及规模。\n- **SOM**：考虑竞品先发优势、医保谈判降价与 BD 合作分成比例后的归属公司稳态峰值收入。\n\n## 2. 真利润穿透与现金跑道\n\n- 剥离一次性 BD 首付款与非现金股权对价，独立评估持续商业化造血能力；\n- 统一按 `可动用流动类现金 − 全部有息负债 = 真实净现金` 测算现金跑道（年），防范低位大折价配售稀释。\n\n## 3. 港股流动性折价与硬证伪红线\n\n- 监控近 20 日日均成交额红线（低于 1,000 万 HKD 时须计入显著冲击成本与 20%–50% 流动性折价）；\n- **硬证伪红线**：核心管线关键临床读出失败、重大 BD 合作退货或现金跑道缩窄至 1.5 年以内。\n"
+    }
+  ],
+  "industry_reports": [
+    {
+      "id": "demo-ind-cpo",
+      "chain_name": "光模块与AI算力互联",
+      "report_date": "2026-12-15",
+      "report_title": "光模块与AI算力互联产业链深度研究（公开演示样板）",
+      "model_name": "v2.0 框架演示样板",
+      "prompt_version": "industry_chain_report-1.0.0",
+      "created_at": "2026-12-15T14:00:00+08:00",
+      "report_markdown": "# 光模块与AI算力互联产业链深度研究（公开演示样板）\n\n## 核心结论\n\n- 行业正处于 800G 向 1.6T 升级的黄金窗口期，核心变量为北美云厂资本开支可持续性与上游光芯片产能供给剪刀差。\n- 投资须分离“行业出货量增长”与“二级市场估值倍数回归”，重点跟踪上游 EML/CW 芯片供给与硅光/CPO 技术演进。\n",
+      "nodes": [
+        {"node_type": "upstream", "node_name": "光芯片（EML / CW / VCSEL）与电芯片（DSP）", "description": "决定高端光模块供给瓶颈与毛利分配", "confidence": "high"},
+        {"node_type": "midstream", "node_name": "高速光模块封装制造（800G / 1.6T）", "description": "中国头部厂商占据全球核心份额，良率与交付为关键护城河", "confidence": "high"},
+        {"node_type": "downstream", "node_name": "北美与国内头部云厂商及 GPU 集群", "description": "资本开支周期主导全产业链景气度", "confidence": "high"},
+        {"node_type": "risk", "node_name": "AI 商业化变现节奏与 CPO 路线替代", "description": "若资本开支放缓将触发行业性 PE 压缩", "confidence": "medium"}
+      ]
+    }
+  ],
+  "ideas": [
+    {
+      "id": 1,
+      "title": "景气进攻标的不怕业绩慢一点，怕的是高预期下 PE 倍数先杀",
+      "content": "对 AI 算力、光模块等高景气赛道，必须同时做盈利预测与估值倍数压缩二维压力测试；在一致预期高度一致、两融拥挤度高企时，严格控制追高冲动。",
+      "tags": ["估值纪律", "PE压缩", "景气进攻"],
+      "status": "active",
+      "conviction": 5,
+      "time_horizon": "中期",
+      "updated_at": "2026-12-18"
+    },
+    {
+      "id": 2,
+      "title": "18A 创新药市场空间必须过 TAM/SAM/SOM 漏斗，且叠加港股流动性折价",
+      "content": "不可用全球理论患者数直接算峰值，必须扣除支付能力、竞品份额和 BD 分成比例；同时按单只 ≤10% 卫星仓控制二元临床风险。",
+      "tags": ["18A创新药", "rNPV", "仓位纪律"],
+      "status": "active",
+      "conviction": 5,
+      "time_horizon": "长期",
+      "updated_at": "2026-12-17"
+    }
+  ],
+  "overview": {
+    "generated_at": "2026-12-18T15:30:00+08:00",
+    "headline": {
+      "stance": "国家队高胜率左侧护盘区（演示快照）",
+      "position_budget": "65%–85%（分 2–3 批左侧加仓）",
+      "style_tilt": "短线红利防御占优，成长宜逢回踩低吸（公开静态演示快照）",
+      "tone": "positive"
+    },
+    "macro": {
+      "fetched_at": "2026-12-18T15:00:00+08:00",
+      "sources": ["公开示例快照（本地部署后直连您自己的同花顺 fuyao MCP）"],
+      "status": "loaded",
+      "temperature": 63.8,
+      "regime": "温和偏暖",
+      "style_hint": "景气主线结构性进攻",
+      "total_turnover_yi": 13466.43,
+      "style_spreads": {
+        "growth_vs_dividend_pp": -1.79,
+        "small_vs_large_pp": -1.13,
+        "star_vs_hs300_pp": 0.33
+      },
+      "sentiment": {
+        "trade_date": "2026-12-18",
+        "limit_up_count": 57,
+        "limit_down_count": 20,
+        "limit_break_count": 17,
+        "seal_rate_pct": 77.0
+      },
+      "indices": [
+        {"code": "000001.SH", "name": "上证指数", "group": "大盘", "last_price": 3619.74, "change_pct": 0.10, "turnover_yi": 6204.27},
+        {"code": "399001.SZ", "name": "深证成指", "group": "大盘", "last_price": 10722.55, "change_pct": -0.84, "turnover_yi": 7262.16},
+        {"code": "000300.SH", "name": "沪深300", "group": "核心宽基", "last_price": 3990.70, "change_pct": -0.05, "turnover_yi": 3656.53},
+        {"code": "399006.SZ", "name": "创业板指", "group": "成长进攻", "last_price": 2338.39, "change_pct": -1.19, "turnover_yi": 3359.76},
+        {"code": "000688.SH", "name": "科创50", "group": "硬科技", "last_price": 1343.90, "change_pct": 0.28, "turnover_yi": 852.98},
+        {"code": "000852.SH", "name": "中证1000", "group": "小盘弹性", "last_price": 6130.16, "change_pct": -1.18, "turnover_yi": 2733.74},
+        {"code": "000015.SH", "name": "上证红利", "group": "红利防御", "last_price": 3342.11, "change_pct": 0.60, "turnover_yi": 278.84}
+      ],
+      "data_gaps": []
+    },
+    "etf": {
+      "online": true,
+      "url": "https://nio012.github.io/jiaoyan-etf-flow/",
+      "latest_signal": {
+        "date": "2026-12-18",
+        "signal": "BUY_HIGH_PROB",
+        "headline": "高胜率左侧买入提醒：国家队脉冲护盘 + 指数极低位共振",
+        "nt_flow_20d": 1426.4,
+        "hs300_pct_250": 8.0,
+        "cyb_pct_250": 7.1,
+        "kc50_pct_250": 18.2
+      }
+    },
+    "sector_matrix": [
+      {"sector": "半导体/芯片", "end_aum_yi": 676.0, "flow_20d_yi": 24.09, "twr_pct": 91.5, "flow_signal": "资金净流入", "matched_industry_report_id": null},
+      {"sector": "新能源/光伏", "end_aum_yi": 318.4, "flow_20d_yi": -3.09, "twr_pct": 12.8, "flow_signal": "资金平衡", "matched_industry_report_id": null},
+      {"sector": "消费白酒", "end_aum_yi": 284.2, "flow_20d_yi": -4.71, "twr_pct": -8.4, "flow_signal": "资金平衡", "matched_industry_report_id": null},
+      {"sector": "科技/AI通信", "end_aum_yi": 241.6, "flow_20d_yi": -6.73, "twr_pct": 64.2, "flow_signal": "资金净流出", "matched_industry_report_id": "demo-ind-cpo"},
+      {"sector": "医药医疗", "end_aum_yi": 512.7, "flow_20d_yi": -8.69, "twr_pct": -4.1, "flow_signal": "资金净流出", "matched_industry_report_id": null},
+      {"sector": "红利/央企", "end_aum_yi": 405.3, "flow_20d_yi": -18.09, "twr_pct": 28.6, "flow_signal": "资金净流出", "matched_industry_report_id": null},
+      {"sector": "金融/券商", "end_aum_yi": 792.1, "flow_20d_yi": -43.08, "twr_pct": 33.4, "flow_signal": "资金净流出", "matched_industry_report_id": null}
+    ],
+    "portfolio": {
+      "total_weight_pct": 60.0,
+      "role_breakdown": {"核心复利底仓": 25.0, "景气进攻波段": 25.0, "高赔率期权卫星仓": 10.0},
+      "factor_breakdown": {"新能源/薄膜电容制造": 25.0, "北美AI算力/光模块": 25.0, "创新药/18A自免单抗": 10.0},
+      "risk_warnings": [],
+      "items": [
+        {"id": "wl-1", "stock_code": "600563.SH", "stock_name": "法拉电子", "portfolio_role": "核心复利底仓", "target_weight_pct": 25.0, "factor_tag": "新能源/薄膜电容制造", "core_thesis": "全球薄膜电容龙头，高 ROE/高现金流/低估值分位，新能源车+风光储+AI电源稳健扩量", "valuation_zone": "PE-TTM 低分位安全边际区，适合逢回踩定投配置", "invalidation_line": "连续 2 季度扣非净利率跌破 21% 或核心份额下滑", "latest_report_id": "demo-600563", "latest_report_date": "2026-12-14"},
+        {"id": "wl-2", "stock_code": "300308.SZ", "stock_name": "中际旭创", "portfolio_role": "景气进攻波段", "target_weight_pct": 25.0, "factor_tag": "北美AI算力/光模块", "core_thesis": "800G/1.6T 全球核心龙头，AI 算力资本开支主受益，关注盈利兑现与 PE 压缩赛跑", "valuation_zone": "景气高位，须重点防范北美云厂 Capex 放缓触发 PE 压缩", "invalidation_line": "北美四大云厂下修次年 Capex 指引或 1.6T 份额不及预期", "latest_report_id": "demo-300308", "latest_report_date": "2026-12-14"},
+        {"id": "wl-3", "stock_code": "02509.HK", "stock_name": "荃信生物-B", "portfolio_role": "高赔率期权卫星仓", "target_weight_pct": 10.0, "factor_tag": "创新药/18A自免单抗", "core_thesis": "自免双抗/多抗管线梯度清晰，BD 出海与商业化提供高赔率，兼顾港股流动性折价", "valuation_zone": "rNPV 锚定，单只卫星仓风险预算 ≤ 10%", "invalidation_line": "核心临床三期读出失败、BD 终止或现金跑道 < 1.5 年", "latest_report_id": "demo-02509", "latest_report_date": "2026-12-17"}
+      ]
+    },
+    "catalysts": [
+      {"id": "cat-1", "event_date": "2027-01-28", "stock_code": "300308.SZ", "stock_name": "中际旭创", "category": "海外映射/Capex", "title": "北美四大云厂 2026Q4 财报与 2027 年 AI Capex 指引窗口", "impact": "positive", "verification_note": "核验 1.6T 需求节奏与资本开支增速是否维持双位数扩张", "status": "pending"},
+      {"id": "cat-2", "event_date": "2027-03-25", "stock_code": "600563.SH", "stock_name": "法拉电子", "category": "财报/业绩", "title": "2026 年报及高分红预案披露窗口", "impact": "positive", "verification_note": "核验毛利率、经营现金流净现比与分红率是否维持高位", "status": "pending"},
+      {"id": "cat-3", "event_date": "2027-03-30", "stock_code": "02509.HK", "stock_name": "荃信生物-B", "category": "临床/审评", "title": "2026 全年业绩、真实净现金跑道及核心自免管线临床/BD 进展披露", "impact": "neutral", "verification_note": "剔除一次性首付款核验商业化爬坡与日均成交流动性", "status": "pending"}
+    ],
+    "latest_reports": {
+      "daily": [{"id": 101, "title": "A股盘前策略推演（公开演示样板）"}],
+      "stocks": [{"id": "demo-600563"}, {"id": "demo-300308"}, {"id": "demo-02509"}],
+      "industry": [{"id": "demo-ind-cpo"}]
+    },
+    "active_ideas": [{"id": 1}, {"id": 2}],
+    "data_layer": {
+      "fuyao_configured": ["fuyao-a-share", "fuyao-a-share-index", "fuyao-fund", "fuyao-meta"],
+      "etf_online": true
+    },
+    "syntheses": [
+      {
+        "id": "demo-synth-1",
+        "generated_at": "2026-12-18T15:35:00+08:00",
+        "model_name": "演示样板 · Antigravity v2.0",
+        "summary_markdown": "## 1. 一句话总控定调与仓位风险预算\n\n- **总控定调**：【演示快照】国家队汇金宽基近 20 日净流入 **+1,426.4 亿元** 且沪深300 处于近一年 **8.0%** 极低分位，同时全 A 两市成交额维持 **13,466 亿元**、涨停封板率 **77.0%**，整体处于「**指数左侧高胜率护盘 + 结构性分化**」格局。\n- **仓位风险预算**：建议组合总风险预算维持 **65%–85%**（分 2–3 批在回踩时逐步配置，不追单日情绪脉冲）。\n\n## 2. 宏观体温 × 国家队资金 × 行业 ETF 共振判断\n\n- **主攻共振方向**：**半导体/芯片**（近 20 日净申赎 **+24.09 亿元**，叠加科创 50 相对沪深 300 走强 `+0.33 pp`，资金与硬科技方向形成正反馈）。\n- **左侧观察方向**：**红利/央企与高现金流精密制造**（短线成长 vs 红利剪刀差 `-1.79 pp`，防御属性托底组合回撤）。\n- **警惕背离方向**：**金融/券商**（20 日净流出 `-43.08 亿元`）及高一致预期下的算力拥挤交易，严防盈利增速边际放缓触发 PE 压缩。\n\n## 3. 核心观察池逐只行动策略与硬证伪红线\n\n| 标的 | 组合角色 | 目标权重 | 当前策略 | 硬证伪红线 |\n| --- | --- | ---: | --- | --- |\n| 法拉电子（600563.SH） | 核心复利底仓 | 25% | 估值低分位区稳步配置 | 连续 2 季度扣非净利率 < 21% |\n| 中际旭创（300308.SZ） | 景气进攻波段 | 25% | 严守估值纪律，紧盯 2027Q1 云厂 Capex 指引 | 北美云厂下修 Capex 或 1.6T 份额下滑 |\n| 荃信生物-B（02509.HK） | 高赔率期权卫星仓 | 10% | 严控单只 ≤ 10%，防范港股流动性折价 | 核心临床失败或现金跑道 < 1.5 年 |\n\n## 4. 近期硬催化剂应对与组合体检\n\n- 当前示例观察池合计目标权重 **60.0%**，三大风险因子（新能源制造 / 北美 AI 算力 / 创新药自免）分散度健康，**无单因子过度集中告警**。\n- 最近硬验证窗口为 **2027-01-28**（北美四大云厂财报与 Capex 指引），在此之前不提前押注单一方向满仓。\n\n## 5. 反共识警示与使用说明\n\n> [!NOTE] 以上为 **GitHub Pages 纯静态演示样板**，不调用作者任何大模型或数据接口。点击页面右上角「GitHub 源码与部署指南」克隆本项目到本地后，在「模型设置」填入您自己的 API Key 与数据源，即可每日一键生成实时专属研判。\n"
+      }
+    ]
+  }
+}

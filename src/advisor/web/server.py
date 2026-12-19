@@ -1,0 +1,567 @@
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import threading
+import urllib.request
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
+
+from advisor.connectors.eastmoney_connector import EastmoneyConnector
+from advisor.llm import LLMClient, PromptLogger
+from advisor.repositories import PromptLogRepository
+from advisor.web.attribution import AttributionService
+from advisor.web.db import ResearchDatabase
+from advisor.web.industry_chain import IndustryChainService
+from advisor.web.information_collection import AStockDataProvider, EastmoneyResearchProvider, InformationCollectionService
+from advisor.web.llm import ChatService, LLMError
+from advisor.web.jobs import DataJobManager
+from advisor.web.report_generation import ReportGenerationService
+from advisor.web.research_runs import ResearchRunOrchestrator
+from advisor.web.secrets import KeychainSecretStore, default_secret_store
+from advisor.web.stock_deep_dive import StockDeepDiveService, normalize_stock_code
+from advisor.web.research_sessions import ResearchSessionService, question_coverage
+from advisor.web.research_evidence import freeze_documents
+from advisor.web.multi_source import MultiSourceResearchProvider
+from advisor.connectors.research_mcp import connection_status
+from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
+from advisor.llm.agy_cli import is_keyless_profile
+from advisor.web.decision_overview import build_decision_overview, synthesize_decision_overview
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+STATIC_ROOT = Path(__file__).with_name("static")
+
+
+class AdvisorWebApp:
+    def __init__(self, project_root: Path = PROJECT_ROOT, db: ResearchDatabase | None = None, secrets=None):
+        self.project_root = project_root
+        self.db = db or ResearchDatabase(project_root / "data_cache" / "advisor_web.sqlite3")
+        self.secrets = secrets or default_secret_store(project_root)
+        self.sessions = ResearchSessionService(self.db)
+        if not self.db.get_profile("codex-local"):
+            self.db.save_profile({"id": "codex-local", "name": "Codex 本机分析", "provider_type": "codex_cli",
+                "api_style": "codex_cli", "base_url": "", "model": "", "timeout": 600,
+                "context_tokens": 200000, "max_tokens": 32000, "output_char_budget": 0})
+        if not self.db.get_profile("agy-local"):
+            self.db.save_profile({"id": "agy-local", "name": "Antigravity 本机分析", "provider_type": "agy_cli",
+                "api_style": "agy_cli", "base_url": "", "model": "gemini-4-neon-high", "timeout": 600,
+                "context_tokens": 200000, "max_tokens": 32000, "output_char_budget": 0})
+        if not self.db.get_profile("gemini-api"):
+            self.db.save_profile({"id": "gemini-api", "name": "Gemini 官方 API", "provider_type": "gemini",
+                "api_style": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "model": "gemini-2.5-pro", "timeout": 300, "context_tokens": 200000,
+                "max_tokens": 16000, "output_char_budget": 50000})
+        self.prompt_log_repository = PromptLogRepository(self.db)
+        self.llm_client = LLMClient(logger=PromptLogger(self.prompt_log_repository))
+        self.llm_client.supports_mock_fallback = False
+        self.chat = ChatService(self.db, self.secrets, project_root, client=self.llm_client)
+        self.reports = ReportGenerationService(project_root, self.db, self.secrets, client=self.llm_client)
+        self.stocks = StockDeepDiveService(project_root, self.db, self.secrets, client=self.llm_client)
+        self.industry = IndustryChainService(project_root, self.db, self.secrets, client=self.llm_client)
+        self.attribution = AttributionService(project_root, self.db, self.secrets, client=self.llm_client)
+        self.jobs = DataJobManager(project_root, self.db, self.secrets)
+        self._research_threads: dict[str, threading.Thread] = {}
+        self._research_lock = threading.Lock()
+        self.db.sync_reports(project_root)
+
+    def _research_spec(self, module: str, body: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+        if module not in {"stock", "industry", "premarket"}:
+            raise ValueError("研究模块仅支持 stock、industry 或 premarket")
+        profile_id = str(body.get("profile_id") or "")
+        profile = self.db.get_profile(profile_id)
+        if not profile or not profile.get("enabled"):
+            raise ValueError("模型配置不存在或未启用")
+        if module == "stock":
+            stock_code = normalize_stock_code(str(body.get("stock_code") or "").strip())
+            if not stock_code:
+                raise ValueError("股票代码不能为空")
+            subject = {"stock_code": stock_code, "stock_name": str(body.get("stock_name") or stock_code).strip()}
+        elif module == "industry":
+            chain_name = str(body.get("chain_name") or "").strip()
+            if not chain_name:
+                raise ValueError("产业链名称不能为空")
+            subject = {"chain_name": chain_name}
+        else:
+            subject = {
+                "target_date": str(body.get("target_date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
+            }
+        return subject, profile_id, str(profile.get("model") or "")
+
+    def _collector_for(self, module: str) -> InformationCollectionService:
+        providers: dict[str, Any] = {}
+        if module == "stock":
+            providers["a_stock_data"] = MultiSourceResearchProvider(AStockDataProvider(self.stocks.stock_data_connector))
+        else:
+            api_key = self.secrets.get_data_source("eastmoney")
+            if api_key:
+                providers["eastmoney_research"] = EastmoneyResearchProvider(
+                    self.project_root, EastmoneyConnector(api_key=api_key, timeout=30)
+                )
+        if module != "stock":
+            providers["eastmoney_research"] = MultiSourceResearchProvider(providers.get("eastmoney_research"))
+        return InformationCollectionService(self.db, providers=providers)
+
+    def _execute_research(self, module: str, body: dict[str, Any], run_id: str = "") -> dict[str, Any]:
+        subject, profile_id, model_name = self._research_spec(module, body)
+        body = dict(body)
+        body["research_mode"] = "unified"
+        body["depth"] = "unified"
+        entity = str(subject.get("stock_code") or subject.get("chain_name") or subject.get("target_date"))
+        session_id = str(body.get("session_id") or "")
+        if not session_id:
+            session_id = self.sessions.create(module, entity, entity + " 研究")["id"]
+        self.sessions.snapshot(session_id, module, entity)  # Reject cross-subject reuse before changing questions.
+        if str(body.get("focus") or "").strip():
+            self.sessions.add_question(session_id, str(body["focus"]))
+        context = self.sessions.snapshot(session_id, module, entity)
+        body["session_id"] = session_id
+        context_items = [{"requirement_key": "research.context", "data_type": "研究问题与讨论版本", "normalized_payload": context}]
+        if module == "stock":
+            documents = freeze_documents(self.stocks._cninfo_cache(entity), self.project_root / "data_cache" / "research_evidence")
+            context_items.append({"requirement_key": "research.documents", "data_type": "封存的个股补充资料",
+                "normalized_payload": documents})
+        body["_context_items"] = context_items
+        orchestrator = ResearchRunOrchestrator(self.db, self._collector_for(module))
+
+        def analyze(request: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+            if module == "stock":
+                report = self.stocks.generate_from_snapshot(request, snapshot)
+            elif module == "industry":
+                report = self.industry.generate_from_snapshot(request, snapshot)
+            else:
+                report = self.reports.generate_from_snapshot(str(request.get("profile_id") or profile_id), snapshot)
+            markdown = str(report.get("report_markdown") or report.get("markdown_content") or "")
+            self.sessions.record_report(session_id, str(report.get("id") or ""), snapshot["id"], markdown)
+            report["_question_gaps"] = any(q["status"] == "unanswered" for q in question_coverage(markdown, context))
+            return report
+
+        return orchestrator.execute(
+            run_id=run_id,
+            module=module,
+            subject=subject,
+            request_payload=dict(body),
+            profile_id=profile_id,
+            model_name=model_name,
+            analysis_callback=analyze,
+        )
+
+    def _research_thread_target(self, run_id: str, module: str, body: dict[str, Any]) -> None:
+        try:
+            self._execute_research(module, body, run_id=run_id)
+        except Exception as exc:
+            self.db.update_research_run(
+                run_id, status="failed", stage="failed", error_message=str(exc), finished_at=datetime.now().isoformat(timespec="seconds")
+            )
+        finally:
+            with self._research_lock:
+                self._research_threads.pop(run_id, None)
+
+    def start_research_run(self, module: str, body: dict[str, Any]) -> dict[str, Any]:
+        subject, profile_id, model_name = self._research_spec(module, body)
+        run = self.db.create_research_run(
+            module=module,
+            subject=subject,
+            request_payload=dict(body),
+            profile_id=profile_id,
+            model_name=model_name,
+        )
+        thread = threading.Thread(
+            target=self._research_thread_target,
+            args=(run["id"], module, dict(body)),
+            daemon=True,
+            name=f"research-{module}-{run['id'][:8]}",
+        )
+        with self._research_lock:
+            self._research_threads[run["id"]] = thread
+        thread.start()
+        return run
+
+    def run_research_sync(self, module: str, body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        run = self._execute_research(module, body)
+        if run.get("status") == "failed":
+            raise ValueError(str(run.get("error_message") or "研究运行失败"))
+        report_id = str(run.get("report_id") or "")
+        if module == "stock":
+            report = self.db.get_stock_deep_dive_report(report_id)
+        elif module == "industry":
+            report = self.db.get_industry_chain_report(report_id)
+        else:
+            report = self.db.get_report(int(report_id)) if report_id.isdigit() else None
+        if not report:
+            raise RuntimeError("研究运行完成，但未找到生成报告")
+        return run, report
+
+    def profiles_safe(self) -> list[dict[str, Any]]:
+        profiles = self.db.list_profiles()
+        for profile in profiles:
+            profile["key_present"] = False if is_keyless_profile(profile) else self.secrets.has(profile["id"])
+        return profiles
+
+    def bootstrap(self) -> dict[str, Any]:
+        return {
+            "reports": self.db.list_reports(), "profiles": self.profiles_safe(),
+            "research_sessions": self.sessions.list(),
+            "stock_reports": self.db.list_stock_deep_dive_reports(),
+            "industry_reports": self.db.list_industry_chain_reports(),
+            "trades": self.db.list_trade_records(),
+            "attributions": self.db.list_trade_attributions(),
+            "conversations": self.db.list_conversations(), "ideas": self.db.list_ideas(),
+            "pipeline": self.db.pipeline_status(self.project_root),
+            "datasources": {"eastmoney": {"key_present": self.secrets.has_data_source("eastmoney")}},
+            "settings": {"report_profile_id": self.db.get_setting("report_profile_id")},
+            "research_runs": self.db.list_research_runs(),
+        }
+
+
+class AdvisorRequestHandler(BaseHTTPRequestHandler):
+    server_version = "AShareAdvisor/0.2"
+
+    @property
+    def app(self) -> AdvisorWebApp:
+        return self.server.app  # type: ignore[attr-defined]
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def _json(self, data: Any, status: int = 200) -> None:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers(); self.wfile.write(payload)
+
+    def _error(self, message: str, status: int = 400) -> None:
+        self._json({"error": message}, status)
+
+    def _body(self, max_size: int = 2_000_000) -> dict[str, Any]:
+        size = int(self.headers.get("Content-Length") or 0)
+        if size > max_size:
+            raise ValueError("请求体过大")
+        if not size:
+            return {}
+        data = json.loads(self.rfile.read(size).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        return data
+
+    def _static(self, request_path: str) -> None:
+        relative = "index.html" if request_path in {"/", ""} else request_path.lstrip("/")
+        target = (STATIC_ROOT / relative).resolve()
+        if STATIC_ROOT.resolve() not in target.parents and target != STATIC_ROOT.resolve():
+            self.send_error(HTTPStatus.FORBIDDEN); return
+        if not target.exists() or not target.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND); return
+        content = target.read_bytes()
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_response(200); self.send_header("Content-Type", f"{mime}; charset=utf-8" if mime.startswith(("text/", "application/javascript")) else mime)
+        self.send_header("Content-Length", str(len(content))); self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(content)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path); path, query = parsed.path, parse_qs(parsed.query)
+        try:
+            if path == "/api/health":
+                return self._json({"ok": True, "service": "a-share-research-advisor"})
+            if path == "/api/etf/status":
+                etf_url = os.environ.get("ETF_DASHBOARD_URL", "http://127.0.0.1:8766").rstrip("/")
+                online = False
+                detail = ""
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(f"{etf_url}/api/health", timeout=0.8) as resp:
+                        online = resp.status == 200
+                except Exception as exc:
+                    detail = str(exc)
+                return self._json({"online": online, "url": etf_url, "embed_url": f"{etf_url}/?embed=1", "detail": detail})
+            if path == "/api/bootstrap":
+                return self._json(self.app.bootstrap())
+            if path == "/api/overview":
+                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+                return self._json(build_decision_overview(self.app.db, self.app.project_root, force_refresh=force))
+            if path == "/api/macro/thermometer":
+                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+                return self._json(fetch_macro_thermometer(force=force))
+            if path == "/api/catalysts":
+                return self._json(self.app.db.list_catalysts())
+            if path == "/api/watchlist":
+                return self._json(self.app.db.list_watchlist())
+            if path == "/api/pipeline":
+                return self._json({
+                    "pipeline": self.app.db.pipeline_status(self.app.project_root),
+                    "datasources": {"eastmoney": {"key_present": self.app.secrets.has_data_source("eastmoney")}},
+                    "research_runs": self.app.db.list_research_runs(),
+                })
+            if path == "/api/reports":
+                return self._json(self.app.db.list_reports((query.get("q") or [""])[0], (query.get("frequency") or [""])[0]))
+            if path == "/api/research-runs":
+                return self._json(self.app.db.list_research_runs())
+            match = re.fullmatch(r"/api/research-runs/([a-f0-9]+)", path)
+            if match:
+                run = self.app.db.get_research_run(match.group(1))
+                return self._json(run) if run else self._error("研究运行不存在", 404)
+            match = re.fullmatch(r"/api/reports/(\d+)", path)
+            if match:
+                report = self.app.db.get_report(int(match.group(1)))
+                return self._json(report) if report else self._error("报告不存在", 404)
+            if path == "/api/research-sessions":
+                return self._json(self.app.sessions.list())
+            match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)", path)
+            if match:
+                session = self.app.sessions.get(match.group(1))
+                session["messages"] = self.app.db.list_messages(session["conversation_id"], limit=1000)
+                return self._json(session)
+            if path == "/api/conversations":
+                return self._json(self.app.db.list_conversations())
+            match = re.fullmatch(r"/api/conversations/([a-f0-9]+)/messages", path)
+            if match:
+                return self._json(self.app.db.list_messages(match.group(1)))
+            if path == "/api/ideas":
+                return self._json(self.app.db.list_ideas((query.get("status") or [""])[0]))
+            if path == "/api/profiles":
+                return self._json(self.app.profiles_safe())
+            if path == "/api/stocks/reports":
+                return self._json(self.app.db.list_stock_deep_dive_reports((query.get("q") or [""])[0]))
+            match = re.fullmatch(r"/api/stocks/reports/([a-f0-9]+)", path)
+            if match:
+                report = self.app.db.get_stock_deep_dive_report(match.group(1))
+                return self._json(report) if report else self._error("个股报告不存在", 404)
+            if path == "/api/industry/reports":
+                return self._json(self.app.db.list_industry_chain_reports((query.get("q") or [""])[0]))
+            match = re.fullmatch(r"/api/industry/reports/([a-f0-9]+)", path)
+            if match:
+                report = self.app.db.get_industry_chain_report(match.group(1))
+                return self._json(report) if report else self._error("产业链报告不存在", 404)
+            if path == "/api/attribution/trades":
+                return self._json(self.app.db.list_trade_records())
+            if path == "/api/attribution/reviews":
+                return self._json(self.app.db.list_trade_attributions())
+            if path == "/api/jobs":
+                return self._json(self.app.db.list_jobs())
+            if path.startswith("/api/"):
+                return self._error("API 路径不存在", 404)
+            return self._static(path)
+        except Exception as exc:
+            self._error(str(exc), 500)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            body = self._body(50_000_000 if path == "/api/stocks/documents/upload" else 2_000_000)
+            if path == "/api/research-sessions":
+                module = str(body.get("module") or "stock")
+                subject = str(body.get("subject") or "").strip()
+                if module == "stock": subject = normalize_stock_code(subject)
+                session = self.app.sessions.create(module, subject, str(body.get("title") or subject))
+                if body.get("questions"):
+                    session = self.app.sessions.set_questions(session["id"], list(dict.fromkeys([q["text"] for q in session["questions"]]+body["questions"])))
+                return self._json(session, 201)
+            match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)/chat", path)
+            if match:
+                session = self.app.sessions.get(match.group(1))
+                content = str(body.get("content") or "").strip()
+                if not content: raise ValueError("消息不能为空")
+                if body.get("include_as_question", True):
+                    self.app.sessions.add_question(session["id"], content)
+                result = self.app.chat.send(content, str(body.get("profile_id") or ""), session["conversation_id"])
+                result["session"] = self.app.sessions.get(session["id"])
+                return self._json(result, 201)
+            if path == "/api/research-runs":
+                module = str(body.get("module") or "")
+                request = body.get("request") if isinstance(body.get("request"), dict) else {
+                    key: value for key, value in body.items() if key != "module"
+                }
+                return self._json(self.app.start_research_run(module, request), 202)
+            if path == "/api/datasources/check":
+                return self._json(connection_status())
+            if path == "/api/stocks/documents/upload":
+                return self._json(self.app.stocks.save_cninfo_upload(body), 201)
+            if path == "/api/reports/generate":
+                run, report = self.app.run_research_sync("premarket", body)
+                return self._json({"run": run, "report": report, "reports": self.app.db.list_reports()}, 201)
+            if path == "/api/reports/sync":
+                return self._json({"result": self.app.db.sync_reports(self.app.project_root), "reports": self.app.db.list_reports()})
+            if path == "/api/stocks/reports/generate":
+                run, report = self.app.run_research_sync("stock", body)
+                return self._json({"run": run, "report": report, "stock_reports": self.app.db.list_stock_deep_dive_reports()}, 201)
+            if path == "/api/stocks/reports/import":
+                code = normalize_stock_code(str(body.get("stock_code") or ""))
+                name = str(body.get("stock_name") or code).strip()
+                markdown = str(body.get("report_markdown") or "").strip()
+                if not markdown:
+                    raise ValueError("导入的报告 Markdown 不能为空")
+                report_date = str(body.get("report_date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
+                saved = self.app.db.save_stock_deep_dive_report({
+                    "stock_code": code,
+                    "stock_name": name,
+                    "report_date": report_date,
+                    "report_markdown": markdown,
+                    "report_json": {
+                        "research_mode": "unified",
+                        "imported": True,
+                        "source_note": str(body.get("source_note") or "Antigravity 深度研究导入"),
+                        "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
+                    },
+                    "source_list": [{"type": "imported_markdown", "note": str(body.get("source_note") or "Antigravity 深度研究导入")}],
+                    "model_name": str(body.get("model_name") or "Antigravity v2.0"),
+                    "prompt_version": "enterprise_fundamental_research-1.0",
+                })
+                return self._json({"report": saved, "stock_reports": self.app.db.list_stock_deep_dive_reports()}, 201)
+            if path == "/api/overview/synthesize":
+                profile_id = str(body.get("profile_id") or "")
+                user_focus = str(body.get("focus") or "").strip()
+                saved = synthesize_decision_overview(
+                    db=self.app.db,
+                    secrets=self.app.secrets,
+                    client=self.app.llm_client,
+                    project_root=self.app.project_root,
+                    profile_id=profile_id,
+                    user_focus=user_focus,
+                )
+                return self._json({"synthesis": saved, "syntheses": self.app.db.list_overview_syntheses(limit=8)}, 201)
+            if path == "/api/catalysts":
+                item = self.app.db.save_catalyst(body)
+                return self._json({"item": item, "catalysts": self.app.db.list_catalysts()}, 201)
+            if path == "/api/watchlist":
+                if body.get("stock_code"):
+                    body["stock_code"] = normalize_stock_code(str(body["stock_code"]))
+                item = self.app.db.save_watchlist_item(body)
+                return self._json({"item": item, "watchlist": self.app.db.list_watchlist()}, 201)
+            if path == "/api/industry/reports/generate":
+                run, report = self.app.run_research_sync("industry", body)
+                return self._json({"run": run, "report": report, "industry_reports": self.app.db.list_industry_chain_reports()}, 201)
+            if path == "/api/attribution/trades":
+                trade = self.app.attribution.save_trade(body)
+                return self._json({"trade": trade, "trades": self.app.db.list_trade_records()}, 201)
+            if path == "/api/attribution/reviews/generate":
+                review = self.app.attribution.generate_review(body)
+                return self._json({"review": review, "attributions": self.app.db.list_trade_attributions()}, 201)
+            if path == "/api/profiles":
+                profile = self.app.db.save_profile(body)
+                profile["key_present"] = False if is_keyless_profile(profile) else self.app.secrets.has(profile["id"])
+                return self._json(profile, 201)
+            match = re.fullmatch(r"/api/profiles/([\w-]+)/key", path)
+            if match:
+                key = str(body.get("api_key") or "").strip()
+                if not key:
+                    return self._error("API Key 不能为空")
+                self.app.secrets.set(match.group(1), key)
+                return self._json({"saved": True, "key_present": True})
+            if path == "/api/datasources/eastmoney/key":
+                key = str(body.get("api_key") or "").strip()
+                if not key:
+                    return self._error("东方财富 API Key 不能为空")
+                self.app.secrets.set_data_source("eastmoney", key)
+                return self._json({"saved": True, "key_present": True})
+            if path == "/api/jobs/start":
+                return self._json(self.app.jobs.start(str(body.get("job_type") or ""), bool(body.get("force"))), 202)
+            match = re.fullmatch(r"/api/jobs/([a-f0-9]+)/cancel", path)
+            if match:
+                return self._json(self.app.jobs.cancel(match.group(1)))
+            if path == "/api/conversations":
+                return self._json(self.app.db.create_conversation(str(body.get("title") or "新对话"), body.get("profile_id"), body.get("model")), 201)
+            if path == "/api/chat":
+                result = self.app.chat.send(str(body.get("content") or "").strip(), str(body.get("profile_id") or ""), body.get("conversation_id"))
+                if body.get("save_as_idea"):
+                    user_messages = self.app.db.list_messages(result["conversation_id"], limit=2)
+                    source = user_messages[0] if user_messages else None
+                    result["idea"] = self.app.db.save_idea({
+                        "title": str(body.get("idea_title") or body.get("content") or "对话观点")[:60],
+                        "content": str(body.get("content") or ""), "tags": body.get("idea_tags") or ["对话观点"],
+                        "conviction": body.get("conviction", 3), "time_horizon": body.get("time_horizon", "中期"),
+                        "source_conversation_id": result["conversation_id"], "source_message_id": source.get("id") if source else None,
+                    })
+                return self._json(result, 201)
+            if path == "/api/ideas":
+                return self._json(self.app.db.save_idea(body), 201)
+            return self._error("API 路径不存在", 404)
+        except (ValueError, LLMError, json.JSONDecodeError) as exc:
+            self._error(str(exc), 400)
+        except Exception as exc:
+            self._error(str(exc), 500)
+
+    def do_PUT(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            body = self._body()
+            session_match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)", path)
+            if session_match:
+                return self._json(self.app.sessions.set_questions(session_match.group(1), body.get("questions", [])))
+            match = re.fullmatch(r"/api/profiles/([\w-]+)", path)
+            if match:
+                body["id"] = match.group(1)
+                profile = self.app.db.save_profile(body)
+                profile["key_present"] = False if is_keyless_profile(profile) else self.app.secrets.has(profile["id"])
+                return self._json(profile)
+            match = re.fullmatch(r"/api/catalysts/([\w-]+)", path)
+            if match:
+                item = self.app.db.save_catalyst(body, event_id=match.group(1))
+                return self._json({"item": item, "catalysts": self.app.db.list_catalysts()})
+            match = re.fullmatch(r"/api/ideas/(\d+)", path)
+            if match:
+                return self._json(self.app.db.save_idea(body, int(match.group(1))))
+            return self._error("API 路径不存在", 404)
+        except Exception as exc:
+            self._error(str(exc), 400)
+
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            match = re.fullmatch(r"/api/reports/(\d+)", path)
+            if match:
+                result = self.app.reports.delete(int(match.group(1)))
+                result["reports"] = self.app.db.list_reports()
+                return self._json(result)
+            match = re.fullmatch(r"/api/profiles/([\w-]+)/key", path)
+            if match:
+                return self._json({"deleted": self.app.secrets.delete(match.group(1)), "key_present": False})
+            if path == "/api/datasources/eastmoney/key":
+                return self._json({"deleted": self.app.secrets.delete_data_source("eastmoney"), "key_present": False})
+            match = re.fullmatch(r"/api/catalysts/([\w-]+)", path)
+            if match:
+                return self._json({"deleted": self.app.db.delete_catalyst(match.group(1)), "catalysts": self.app.db.list_catalysts()})
+            match = re.fullmatch(r"/api/watchlist/([\w.-]+)", path)
+            if match:
+                return self._json({"deleted": self.app.db.delete_watchlist_item(match.group(1)), "watchlist": self.app.db.list_watchlist()})
+            self._error("API 路径不存在", 404)
+        except ValueError as exc:
+            self._error(str(exc), 404 if str(exc) == "报告不存在" else 400)
+        except Exception as exc:
+            self._error(str(exc), 500)
+
+
+def run(host: str = "127.0.0.1", port: int = 8765, project_root: Path = PROJECT_ROOT) -> None:
+    app = AdvisorWebApp(project_root)
+    server = ThreadingHTTPServer((host, port), AdvisorRequestHandler)
+    server.app = app  # type: ignore[attr-defined]
+    print(f"椒盐研究工作台已启动: http://{host}:{port}")
+    print("按 Ctrl+C 停止。API Key 保存在 macOS Keychain，不写入 SQLite。")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="椒盐研究本地工作台")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args(argv)
+    run(args.host, args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

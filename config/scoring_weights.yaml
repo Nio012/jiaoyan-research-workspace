@@ -1,0 +1,17 @@
+industry:
+  trend: 0.25
+  relative_strength: 0.20
+  moneyflow: 0.15
+  fundamental: 0.15
+  catalyst: 0.15
+  risk: 0.10
+leader:
+  fundamental: 0.35
+  trend: 0.35
+  elasticity: 0.20
+  risk: 0.10
+thresholds:
+  overweight: 65
+  watch: 50
+  underweight: 35
+

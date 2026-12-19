@@ -1,0 +1,34 @@
+groups:
+  broad_market:
+    标普500指数: SPX
+    纳斯达克综合指数: IXIC
+    纳斯达克100指数: NDX
+    道琼斯工业指数: DJI
+  semiconductor_ai:
+    费城半导体指数: SOX
+    QQQ: QQQ
+    SOXX: SOXX
+    SMH: SMH
+    英伟达: NVDA
+    AMD: AMD
+    博通: AVGO
+    台积电: TSM
+    阿斯麦: ASML
+  new_energy:
+    特斯拉: TSLA
+    LIT: LIT
+    TAN: TAN
+    ICLN: ICLN
+  healthcare:
+    XBI: XBI
+    IBB: IBB
+    XLV: XLV
+  commodities:
+    GLD: GLD
+    CPER: CPER
+    USO: USO
+    XLE: XLE
+  financials:
+    XLF: XLF
+    KRE: KRE
+

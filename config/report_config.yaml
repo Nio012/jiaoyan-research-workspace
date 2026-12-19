@@ -1,0 +1,6 @@
+title: A 股每日策略简报
+top_industries: 6
+leaders_per_industry: 3
+disclaimer: 本报告仅用于研究辅助，不构成投资建议或交易指令；投资决策及风险由使用者独立承担。
+research_prompt: config/research_prompt.md
+required_modules: [overseas_full_mapping, geopolitical_events, domestic_macro, market_regime, full_industry_rotation, stock_leaders, data_quality]

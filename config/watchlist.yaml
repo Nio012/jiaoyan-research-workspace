@@ -1,0 +1,10 @@
+stocks:
+  - {code: 300750.SZ, name: 宁德时代, industry: 锂电池}
+  - {code: 688981.SH, name: 中芯国际, industry: 半导体}
+  - {code: 300308.SZ, name: 中际旭创, industry: 光模块 / CPO}
+  - {code: 600519.SH, name: 贵州茅台, industry: 白酒}
+  - {code: 601899.SH, name: 紫金矿业, industry: 有色金属}
+  - {code: 600036.SH, name: 招商银行, industry: 银行}
+  - {code: 600900.SH, name: 长江电力, industry: 电力}
+  - {code: 300760.SZ, name: 迈瑞医疗, industry: 医疗器械}
+

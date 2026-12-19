@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>椒盐研究 · A股研究工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237c1d1c'/%3E%3Cstop offset='58%25' stop-color='%2321100d'/%3E%3Cstop offset='100%25' stop-color='%235b3b1f'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='3' y='3' width='58' height='58' rx='12' fill='url(%23g)' stroke='%2390632b' stroke-width='3'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-weight='700' fill='%23f0cf85' font-family='Songti SC,STSong,Noto Serif SC,serif'%3E%E6%A4%92%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css?v=20261220d">
+  <link rel="stylesheet" href="./report-controls.css?v=20261220d">
+</head>
+<body>
+  <div class="demo-ribbon">
+    <span><strong>公开静态演示版（零后端流量）</strong> · 所有模型 API 与数据源均支持克隆后在本地自行配置（BYOK），不消耗作者任何接口额度</span>
+    <div class="demo-ribbon-links">
+      <a href="https://github.com/Nio012/jiaoyan-research-workspace" target="_blank" rel="noopener noreferrer">GitHub 源码与部署指南 ↗</a>
+      <a href="https://nio012.github.io/jiaoyan-etf-flow/" target="_blank" rel="noopener noreferrer">独立 ETF 申赎看板 ↗</a>
+    </div>
+  </div>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">椒</div>
+          <div class="brand-text">
+            <strong>椒盐研究</strong>
+            <span>A-SHARE RESEARCH · V2.0</span>
+          </div>
+        </div>
+        <nav id="nav" class="topnav" aria-label="主导航">
+          <button class="nav-item active" data-view="overview">决策总览</button>
+          <button class="nav-item" data-view="reports">研究报告</button>
+          <button class="nav-item" data-view="sessions" hidden>研究会话</button>
+          <button class="nav-item" data-view="stocks">个股分析</button>
+          <button class="nav-item" data-view="industry">行业研究</button>
+          <button class="nav-item" data-view="attribution" hidden>持仓归因</button>
+          <button class="nav-item" data-view="chat" hidden>临时对话</button>
+          <button class="nav-item" data-view="ideas">观点记忆</button>
+          <button class="nav-item nav-item-etf" data-view="etf">⇄ ETF 申赎</button>
+          <button class="nav-item" data-view="settings">模型设置</button>
+        </nav>
+      </div>
+      <div class="top-actions">
+        <span class="pipeline-pill" id="topbar-pipeline-pill" title="数据管线当前状态">静态演示</span>
+        <span class="status-dot"><i></i>脱敏快照</span>
+        <a class="button primary mini" href="https://github.com/Nio012/jiaoyan-research-workspace" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">GitHub 部署 ↗</a>
+        <button class="button secondary mini" id="open-etf-window" title="在独立浏览器标签页打开公开 ETF 申赎面板">独立打开 ETF ↗</button>
+        <button class="button secondary mini" id="sync-reports">同步报告</button>
+      </div>
+    </header>
+
+    <div class="subbar">
+      <div class="subbar-left">
+        <span class="eyebrow" id="view-eyebrow">DECISION OVERVIEW</span>
+        <h1 id="view-title">决策总览</h1>
+      </div>
+      <div class="subbar-right">
+        <span class="framework-badge">v2.0 投研总控 · 同花顺 fuyao 实时数据 · ETF 资金流 · 组合风控</span>
+        <span class="foot-note">本地运行 · 人工最终决策</span>
+      </div>
+    </div>
+
+    <main class="workspace">
+      <section class="view active" id="view-overview">
+        <div class="overview-scroll">
+          <div class="ov-hero panel">
+            <div class="ov-hero-left">
+              <div class="ov-stance-row">
+                <span class="ov-pill info" id="ov-stance-pill">加载实时数据…</span>
+                <strong class="ov-budget" id="ov-budget">仓位风险预算：计算中…</strong>
+              </div>
+              <div class="ov-style-line" id="ov-style-tilt">正在聚合宏观风偏体温计、同花顺 fuyao 指数与 ETF 国家队资金流…</div>
+              <div class="ov-source-strip" id="ov-source-strip"></div>
+            </div>
+            <div class="ov-hero-right">
+              <select id="ov-profile" title="选择综合研判推理模型"></select>
+              <input id="ov-focus" placeholder="本次综合研判侧重点（选填，如：科技 vs 红利配置）">
+              <div class="ov-hero-btns">
+                <button class="button secondary mini" id="ov-refresh">刷新实时数据</button>
+                <button class="button primary" id="ov-synthesize">✦ 一键综合研判</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ov-kpi-grid" id="ov-kpi-grid">
+            <div class="ov-kpi panel"><span class="ov-kpi-label">宏观风偏温度</span><b class="ov-kpi-val">--</b><small>加载中…</small></div>
+            <div class="ov-kpi panel"><span class="ov-kpi-label">全 A 两市成交额</span><b class="ov-kpi-val">--</b><small>同花顺指数实时</small></div>
+            <div class="ov-kpi panel"><span class="ov-kpi-label">风格剪刀差</span><b class="ov-kpi-val">--</b><small>成长 vs 红利</small></div>
+            <div class="ov-kpi panel"><span class="ov-kpi-label">涨跌停情绪</span><b class="ov-kpi-val">--</b><small>封板率</small></div>
+            <div class="ov-kpi panel"><span class="ov-kpi-label">国家队 20 日净申赎</span><b class="ov-kpi-val">--</b><small>汇金十大宽基</small></div>
+            <div class="ov-kpi panel"><span class="ov-kpi-label">250 日价格分位</span><b class="ov-kpi-val">--</b><small>沪深300 / 双创</small></div>
+          </div>
+
+          <div class="panel ov-synth-card">
+            <div class="panel-head">
+              <div><span class="eyebrow">UNIFIED CONCLUSION</span><h2>椒盐研究 · 统一综合研判结论</h2></div>
+              <div class="ov-synth-tools">
+                <select id="ov-synth-history" class="mini-select"><option value="">暂无历史研判</option></select>
+                <button class="button secondary mini" id="ov-copy-synth" hidden>复制结论</button>
+              </div>
+            </div>
+            <div class="markdown ov-synth-body" id="ov-synth-body">
+              <div class="empty-state">
+                <b>点击右上角「✦ 一键综合研判」生成今日统一结论</b>
+                <span>系统将自动汇总宏观风偏体温计、国家队/行业 ETF 20 日资金流、最新盘前/行业/个股 v2.0 深度报告、硬催化剂日历与观点记忆，输出可执行的情景判断与证伪红线。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="ov-two-col">
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">SECTOR RESONANCE &amp; INDICES</span><h2>行业 ETF 20 日资金流 × 宽基实时体温</h2></div>
+                <button class="button secondary mini" id="ov-jump-etf">进入 ETF 申赎面板 ↗</button>
+              </div>
+              <div class="table-wrap"><table class="ov-table">
+                <thead><tr><th>行业板块</th><th>规模(亿)</th><th>20日净申赎</th><th>区间收益</th><th>资金状态</th><th>行业报告</th></tr></thead>
+                <tbody id="ov-sector-tbody"><tr><td colspan="6">正在加载行业 ETF 资金流…</td></tr></tbody>
+              </table></div>
+              <div class="ov-subhead">同花顺 fuyao 核心宽基与风格指数实时快照</div>
+              <div class="table-wrap"><table class="ov-table compact">
+                <thead><tr><th>指数</th><th>风格</th><th>最新点位</th><th>涨跌幅</th><th>成交额(亿)</th></tr></thead>
+                <tbody id="ov-indices-tbody"><tr><td colspan="5">正在读取同花顺指数…</td></tr></tbody>
+              </table></div>
+            </div>
+
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">HIGH-FREQUENCY CATALYSTS</span><h2>硬催化剂 &amp; 风险日历</h2></div>
+                <button class="button secondary mini" id="ov-toggle-cat-form">＋ 新增节点</button>
+              </div>
+              <form class="ov-inline-form" id="ov-cat-form" hidden>
+                <div class="form-grid two">
+                  <label>日期<input id="cat-date" type="date" required></label>
+                  <label>类型<select id="cat-category"><option>财报/业绩</option><option>海外映射/Capex</option><option>临床/审评</option><option>解禁/减持</option><option>产能/订单</option><option>政策/会议</option></select></label>
+                  <label>股票代码<input id="cat-code" placeholder="如 300308 或 02509.HK"></label>
+                  <label>股票名称<input id="cat-name" placeholder="如 中际旭创"></label>
+                </div>
+                <label>事件标题<input id="cat-title" required placeholder="例如：北美云厂 Q4 财报及次年 Capex 指引"></label>
+                <div class="form-grid two">
+                  <label>潜在方向<select id="cat-impact"><option value="positive">偏正面催化</option><option value="neutral" selected>关键验证窗</option><option value="negative">风险/压制</option></select></label>
+                  <label>核验要点<input id="cat-note" placeholder="重点看哪项指标或证伪阈值"></label>
+                </div>
+                <div class="form-actions"><button type="submit" class="button primary mini">保存节点</button></div>
+              </form>
+              <div class="ov-cat-list" id="ov-cat-list"></div>
+            </div>
+          </div>
+
+          <div class="panel ov-card">
+            <div class="panel-head">
+              <div><span class="eyebrow">PORTFOLIO HEALTH &amp; WATCHLIST</span><h2>核心观察池 · 组合角色与证伪红线体检</h2></div>
+              <div class="ov-synth-tools">
+                <span class="ov-weight-badge" id="ov-weight-summary">合计目标权重 0%</span>
+                <button class="button secondary mini" id="ov-toggle-wl-form">＋ 添加/更新标的</button>
+              </div>
+            </div>
+            <div class="ov-risk-strip" id="ov-risk-strip" hidden></div>
+            <div class="ov-role-pills" id="ov-role-pills"></div>
+            <form class="ov-inline-form" id="ov-wl-form" hidden>
+              <div class="form-grid four">
+                <label>股票代码<input id="wl-code" required placeholder="300308 / 02509.HK"></label>
+                <label>股票名称<input id="wl-name" required placeholder="中际旭创"></label>
+                <label>组合角色<select id="wl-role"><option>核心复利底仓</option><option>景气进攻波段</option><option>高赔率期权卫星仓</option><option>观察池</option></select></label>
+                <label>目标权重(%)<input id="wl-weight" type="number" min="0" max="100" step="1" value="15"></label>
+              </div>
+              <div class="form-grid two">
+                <label>核心风险因子标签（防隐性集中）<input id="wl-factor" placeholder="例如：北美AI算力/光模块"></label>
+                <label>估值安全区<input id="wl-val" placeholder="例如：PE 低分位安全边际区"></label>
+              </div>
+              <label>核心逻辑一句话<input id="wl-thesis" placeholder="凭什么赚钱、核心驱动是什么"></label>
+              <label>硬证伪红线<input id="wl-invalid" placeholder="触发哪项量化条件说明逻辑被证伪"></label>
+              <div class="form-actions"><button type="submit" class="button primary mini">保存至观察池</button></div>
+            </form>
+            <div class="table-wrap"><table class="ov-table">
+              <thead><tr><th>标的</th><th>组合角色</th><th>目标权重</th><th>因子暴露</th><th>核心逻辑与估值区</th><th>硬证伪红线</th><th>操作</th></tr></thead>
+              <tbody id="ov-wl-tbody"><tr><td colspan="7">正在加载观察池…</td></tr></tbody>
+            </table></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-reports">
+        <div class="report-layout">
+          <aside class="report-browser panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">ARCHIVE</span><h2>历史报告</h2></div>
+              <span class="count" id="report-count">0</span>
+            </div>
+            <div class="pipeline-card">
+              <div class="pipeline-head">
+                <span class="eyebrow">DATA PIPELINE</span>
+                <span class="pipeline-tag">本地分批采集</span>
+              </div>
+              <div class="pipeline-grid">
+                <div>
+                  <div class="pipeline-row"><span>行业批次</span><b id="industry-progress">0 / 11</b></div>
+                  <div class="progress"><i id="industry-bar"></i></div>
+                </div>
+                <div>
+                  <div class="pipeline-row"><span>海外批次</span><b id="overseas-progress">0 / 6</b></div>
+                  <div class="progress"><i id="overseas-bar"></i></div>
+                </div>
+              </div>
+              <small id="pipeline-note">等待同步</small>
+            </div>
+            <div class="filters">
+              <input id="report-search" placeholder="搜索标题、来源或日期…">
+              <select id="report-frequency">
+                <option value="">全部频率</option>
+                <option value="daily">日报</option>
+                <option value="weekly">周报</option>
+              </select>
+            </div>
+            <div class="report-generator">
+              <label><span>盘前推演模型</span><select id="report-profile"></select></label>
+              <button class="button primary" id="generate-report">重新采集并生成盘前推演</button>
+            </div>
+            <div class="job-controls">
+              <div class="job-btn-row">
+                <button class="button secondary mini" id="run-premarket">仅更新盘前数据</button>
+                <button class="button secondary mini" id="run-indexes">运行指数 1 批</button>
+                <button class="button secondary mini" id="run-industry">运行行业 11 批</button>
+                <button class="button secondary mini" id="run-overseas">运行海外 6 批</button>
+                <button class="button danger mini" id="stop-job" hidden>停止</button>
+              </div>
+              <div id="job-status" class="job-status">后台任务待命</div>
+            </div>
+            <div class="report-list" id="report-list"></div>
+          </aside>
+          <article class="report-content panel">
+            <div class="report-meta" id="report-meta">
+              <div class="report-meta-info" id="report-meta-info"><span>请选择一份报告</span></div>
+              <div class="report-meta-actions">
+                <button class="button secondary mini" id="copy-report" hidden>复制 Markdown</button>
+                <button class="button danger mini" id="delete-report" hidden>删除报告</button>
+              </div>
+            </div>
+            <div class="markdown" id="report-markdown">
+              <div class="empty-state">
+                <b>报告会在这里展开</b>
+                <span>每日研究不会消失，它会逐渐成为可回看的判断轨迹。</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-sessions">
+        <div class="report-layout">
+          <aside class="report-browser panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">CONTINUOUS RESEARCH</span><h2>持续研究</h2></div>
+            </div>
+            <div class="stock-generator">
+              <label>历史研究会话<select id="research-session-select"><option value="">选择会话</option></select></label>
+              <label>研究类型<select id="research-session-module"><option value="stock">个股研究</option><option value="industry">产业链研究</option><option value="premarket">盘前研究</option></select></label>
+              <label>研究标的<input id="research-session-subject" placeholder="A股/港股代码（如 300308 / 02509.HK）、产业链或日期"></label>
+              <label>会话名称<input id="research-session-title" placeholder="例如：中际旭创现金流与PE压缩压力测试"></label>
+              <button class="button secondary wide" id="research-session-new">打开或继续该标的研究</button>
+              <label>必须回答的问题（每行一个）<textarea id="research-session-questions" rows="6" placeholder="例如：TAM/SAM/SOM 天花板与真实净现金安全垫如何？"></textarea></label>
+              <button class="button secondary wide" id="research-session-save">保存问题清单</button>
+              <label>分析引擎<select id="research-session-profile"></select></label>
+              <button class="button primary wide" id="research-session-report">结合会话生成报告</button>
+              <button class="button secondary wide" id="research-session-upload">上传本会话个股资料</button>
+              <small>统一 v2.0 研究框架。上传原始材料优先；每次报告自动封存问题、讨论与资料版本。</small>
+              <div id="research-source-status" class="job-status">数据源状态待检查</div>
+              <button class="button secondary mini" id="research-source-check">检查 MCP 连接</button>
+            </div>
+          </aside>
+          <article class="report-content panel">
+            <div class="panel-head session-panel-head">
+              <h2 id="research-session-heading">先建立或选择研究会话</h2>
+            </div>
+            <details class="session-memory-panel">
+              <summary>长期研究记忆</summary>
+              <div id="research-memory-status" class="memory-status">暂无记忆</div>
+              <pre id="research-memory-content" class="memory-pre"></pre>
+            </details>
+            <div id="research-session-messages" class="markdown session-messages">
+              <div class="empty-state">
+                <b>多轮递进式深度研究</b>
+                <span>建立或选择一个标的会话，系统会自动维护长期记忆并在报告中逐条核查问题覆盖率。</span>
+              </div>
+            </div>
+            <div class="session-composer">
+              <textarea id="research-session-input" rows="3" placeholder="继续提问、补充假设或指出需要修正的结论…（Cmd/Ctrl + Enter 快速发送）"></textarea>
+              <div class="session-composer-bar">
+                <label class="check"><input id="research-session-include" type="checkbox" checked>将本次提问加入报告问题清单</label>
+                <button class="button primary" id="research-session-send">发送并继续研究</button>
+              </div>
+              <div id="research-session-report-status" class="job-status"></div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-stocks">
+        <div class="report-layout">
+          <aside class="report-browser panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">FUNDAMENTAL RESEARCH</span><h2>个股基本面研究</h2></div>
+              <span class="count" id="stock-report-count">0</span>
+            </div>
+            <div class="history-block">
+              <div class="history-head">
+                <div class="history-title"><span class="eyebrow">HISTORY</span><b>历史个股报告</b></div>
+                <input id="stock-search" class="mini-search" placeholder="筛选代码/名称…">
+              </div>
+              <div class="report-list" id="stock-report-list"></div>
+            </div>
+            <div class="stock-generator">
+              <label>股票代码（支持 A股 &amp; 港股）<input id="stock-code" placeholder="例如 300308、600563 或 02509.HK"></label>
+              <div class="form-grid two">
+                <label>粗读模型<select id="stock-reader-profile"></select></label>
+                <label>精读模型<select id="stock-profile"></select></label>
+              </div>
+              <label>文档处理模式<select id="stock-document-mode"><option value="auto" selected>自动：PDF/TXT/表格三层材料包</option><option value="text_table">文本 + 财务表格候选</option><option value="pdf_direct">PDF 原文直读（模型支持时）</option><option value="text_only">仅文本，不抽表格</option></select></label>
+              <input type="hidden" id="stock-research-mode" value="unified">
+              <p class="muted">统一 v2.0 框架 · 自动路由 A股/港股数据源 · TAM/SAM/SOM · 筹码与压力测试</p>
+              <label>关注点<textarea id="stock-focus" rows="4" placeholder="例如：重点核验 CPO 演进、TAM/SAM/SOM 天花板、真利润含金量与 PE 压缩风险"></textarea></label>
+              <div class="upload-box">
+                <span class="eyebrow">FIRST SOURCE FALLBACK</span>
+                <label>上传年报/季报/公告<input id="stock-document-file" type="file" multiple accept=".txt,.md,.pdf,.doc,.docx,text/plain,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"></label>
+                <button class="button secondary wide" id="upload-stock-document">上传到本地一级来源缓存</button>
+                <small id="stock-upload-status">上传后会保存到本地 cninfo 缓存，并在后续个股分析中作为一级来源材料读取。</small>
+              </div>
+              <button class="button primary wide" id="generate-stock-report">重新采集并生成个股研究</button>
+              <small>生成前由本地 Python 调用 a-stock-data，抓取腾讯行情、新浪三张财务报表、通达信财务/F10、东财公司资料与巨潮公告；港股代码自动挂载港美股核验规范；各来源失败会单独标成数据缺口。</small>
+            </div>
+          </aside>
+          <article class="report-content panel">
+            <div class="report-meta" id="stock-meta">
+              <div class="report-meta-info" id="stock-meta-info"><span>请选择一份个股报告</span></div>
+              <div class="report-meta-actions">
+                <button class="button secondary mini" id="copy-stock-report" hidden>复制 Markdown</button>
+              </div>
+            </div>
+            <div class="markdown" id="stock-markdown">
+              <div class="empty-state">
+                <b>个股基本面研究会在这里展开</b>
+                <span>输入 A股或港股代码、选择模型与关注点，报告会自动保存进历史列表。</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-industry">
+        <div class="report-layout">
+          <aside class="report-browser panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">INDUSTRY CHAIN</span><h2>行业/产业链研究</h2></div>
+              <span class="count" id="industry-report-count">0</span>
+            </div>
+            <div class="stock-generator">
+              <label>产业链名称<input id="chain-name" placeholder="例如 光模块/CPO、创新药、人形机器人"></label>
+              <input type="hidden" id="chain-depth" value="unified">
+              <label>分析模型<select id="industry-profile"></select></label>
+              <label>关注点<textarea id="chain-focus" rows="4" placeholder="例如：TAM/SAM/SOM 空间、上下游利润剪刀差、海外AI资本开支、A/H映射与反证条件"></textarea></label>
+              <button class="button primary wide" id="generate-industry-report">重新采集并生成产业链研究</button>
+              <small>生成时会带入行业轮换、海外映射和观点记忆；缺失数据会在分析前提中降级说明。</small>
+            </div>
+            <div class="history-head">
+              <div class="history-title"><span class="eyebrow">ARCHIVE</span><b>历史产业链报告</b></div>
+              <input id="industry-search" class="mini-search" placeholder="筛选产业链…">
+            </div>
+            <div class="report-list" id="industry-report-list"></div>
+          </aside>
+          <article class="report-content panel">
+            <div class="report-meta" id="industry-meta">
+              <div class="report-meta-info" id="industry-meta-info"><span>请选择一份产业链报告</span></div>
+              <div class="report-meta-actions">
+                <button class="button secondary mini" id="copy-industry-report" hidden>复制 Markdown</button>
+              </div>
+            </div>
+            <div class="markdown" id="industry-markdown">
+              <div class="empty-state">
+                <b>产业链研究会在这里展开</b>
+                <span>报告会保存历史，并提取上中下游、应用、客户、利润分布和风险节点。</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-attribution">
+        <div class="ideas-layout">
+          <div class="panel idea-form">
+            <div class="panel-head"><div><span class="eyebrow">TRADE RECORD</span><h2>记录交易</h2></div></div>
+            <div class="form-grid two">
+              <label>交易日期<input id="trade-date" type="date"></label>
+              <label>操作<select id="trade-action"><option value="buy">买入</option><option value="sell">卖出</option><option value="add">加仓</option><option value="reduce">减仓</option></select></label>
+              <label>股票代码<input id="trade-code" placeholder="300308 或 02509.HK"></label>
+              <label>股票名称<input id="trade-name" placeholder="中际旭创"></label>
+              <label>成交价格<input id="trade-price" type="number" step="0.01"></label>
+              <label>数量<input id="trade-quantity" type="number" step="1"></label>
+            </div>
+            <label>手续费<input id="trade-fee" type="number" step="0.01" value="0"></label>
+            <label>交易理由<textarea id="trade-reason" rows="3" placeholder="组合角色定位、事前逻辑、止损/风险边界"></textarea></label>
+            <label>投资假设<textarea id="trade-thesis" rows="3" placeholder="例如：海外AI资本开支上行，CPO景气延续，关键证伪指标为…"></textarea></label>
+            <button class="button primary wide" id="save-trade">保存交易</button>
+          </div>
+          <div class="panel idea-library">
+            <div class="panel-head">
+              <div><span class="eyebrow">ATTRIBUTION</span><h2>归因复盘</h2></div>
+              <span class="count" id="attribution-count">0</span>
+            </div>
+            <div class="stock-generator attribution-panel">
+              <div class="form-grid two">
+                <label>选择交易<select id="attribution-trade"></select></label>
+                <label>归因模型<select id="attribution-profile"></select></label>
+              </div>
+              <div class="form-grid four">
+                <label>当前价格<input id="attribution-current-price" type="number" step="0.01"></label>
+                <label>基准收益<input id="attribution-benchmark" type="number" step="0.01" placeholder="0.02 或 2"></label>
+                <label>行业收益<input id="attribution-industry-return" type="number" step="0.01" placeholder="0.06 或 6"></label>
+                <label>是否执行计划<select id="attribution-plan-followed"><option value="true">是</option><option value="false">否</option></select></label>
+              </div>
+              <button class="button primary wide" id="generate-attribution">生成归因复盘</button>
+            </div>
+            <div id="trade-list" class="idea-list"></div>
+            <div class="markdown attribution-md" id="attribution-markdown">
+              <div class="empty-state">
+                <b>归因记录会在这里展开</b>
+                <span>先保存交易，再填写当前价格与基准/行业收益生成复盘。</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-chat">
+        <div class="chat-layout">
+          <aside class="conversation-panel panel">
+            <button class="button primary wide" id="new-conversation">＋ 新建临时对话</button>
+            <div id="conversation-list" class="conversation-list"></div>
+          </aside>
+          <div class="chat-panel panel">
+            <div class="chat-toolbar">
+              <div><span class="eyebrow">TEMPORARY DIALOGUE</span><h2 id="chat-title">新的临时对话</h2></div>
+              <select id="chat-profile"></select>
+            </div>
+            <div class="messages" id="messages">
+              <div class="empty-state">
+                <b>让观点与数据发生摩擦</b>
+                <span>系统会自动带入最近报告与有效观点，并要求给出可证伪条件。</span>
+              </div>
+            </div>
+            <div class="composer">
+              <textarea id="chat-input" rows="3" placeholder="例如：我认为光模块短期拥挤，但 1.6T 放量趋势仍在，请结合最新报告反驳或验证。（Cmd/Ctrl + Enter 发送）"></textarea>
+              <div class="composer-actions">
+                <label class="check"><input type="checkbox" id="save-as-idea"> 同时沉淀为研究观点</label>
+                <button class="button primary" id="send-chat">发送 <span>↗</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-ideas">
+        <div class="ideas-layout">
+          <div class="panel idea-form">
+            <div class="panel-head"><div><span class="eyebrow">THESIS MEMORY</span><h2>记录新观点</h2></div></div>
+            <label>观点标题<input id="idea-title" placeholder="一句话概括核心命题"></label>
+            <label>观点内容<textarea id="idea-content" rows="7" placeholder="写下逻辑、证据、反例与需要观察的证伪触发条件…"></textarea></label>
+            <div class="form-grid">
+              <label>标签<input id="idea-tags" placeholder="光模块, 风险偏好"></label>
+              <label>时间跨度<select id="idea-horizon"><option>短期</option><option selected>中期</option><option>长期</option></select></label>
+              <label>确信度<select id="idea-conviction"><option value="1">1 · 很低</option><option value="2">2 · 偏低</option><option value="3" selected>3 · 中等</option><option value="4">4 · 较高</option><option value="5">5 · 很高</option></select></label>
+            </div>
+            <button class="button primary wide" id="save-idea">保存观点</button>
+          </div>
+          <div class="panel idea-library">
+            <div class="panel-head">
+              <div><span class="eyebrow">ACTIVE THESES</span><h2>研究记忆</h2></div>
+              <span class="count" id="idea-count">0</span>
+            </div>
+            <div id="idea-list" class="idea-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-etf">
+        <div class="etf-shell" id="etf-shell">
+          <div class="etf-offline panel" id="etf-offline" hidden>
+            <span class="eyebrow">ETF FLOW DASHBOARD</span>
+            <h2>ETF 申赎与资金流研究面板尚未启动</h2>
+            <p id="etf-offline-msg">正在检测本机 8766 端口服务状态…</p>
+            <div class="etf-offline-actions">
+              <button class="button primary" id="retry-etf-panel">重新检测并加载</button>
+              <a class="button secondary" id="etf-direct-link" href="http://127.0.0.1:8766" target="_blank" rel="noopener noreferrer">直接打开 http://127.0.0.1:8766 ↗</a>
+            </div>
+            <p class="security-note">建议使用桌面「启动椒盐研究工作台.command」快捷脚本，一键同时拉起椒盐研究（8765）与 ETF 申赎面板（8766）。</p>
+          </div>
+          <iframe id="etf-frame" class="etf-frame" title="椒盐研究 · ETF 申赎与资金流研究面板" hidden></iframe>
+        </div>
+      </section>
+
+      <section class="view" id="view-settings">
+        <div class="settings-layout">
+          <div class="panel profiles-panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">PROVIDERS</span><h2>模型配置</h2></div>
+              <button class="button secondary mini" id="new-profile">＋ 添加</button>
+            </div>
+            <div id="profile-list" class="profile-list"></div>
+            <div class="datasource-box">
+              <div class="ds-head">
+                <div><span class="eyebrow">DATA SOURCE</span><h3>东方财富数据</h3></div>
+                <small id="eastmoney-key-status">尚未配置密钥</small>
+              </div>
+              <input id="eastmoney-key" type="password" autocomplete="new-password" placeholder="保存到 macOS Keychain">
+              <div class="form-actions">
+                <button class="button danger mini" id="delete-eastmoney-key">删除</button>
+                <button class="button secondary mini" id="save-eastmoney-key">保存数据密钥</button>
+              </div>
+            </div>
+          </div>
+          <form class="panel profile-form" id="profile-form">
+            <div class="panel-head"><div><span class="eyebrow">MODEL PROFILE</span><h2 id="profile-form-title">编辑模型</h2></div></div>
+            <input type="hidden" id="profile-id">
+            <div class="form-grid two">
+              <label>显示名称<input id="profile-name" required></label>
+              <label>供应商标识<input id="profile-provider" required placeholder="openai / deepseek / custom"></label>
+            </div>
+            <label>API Base URL<input id="profile-base" required placeholder="https://api.openai.com/v1"></label>
+            <div class="form-grid two">
+              <label>模型名称<input id="profile-model" required placeholder="gpt-5.5 或其他模型"></label>
+              <label>API 协议<select id="profile-style"><option value="agy_cli">Antigravity 本机分析（使用已登录账户）</option><option value="codex_cli">Codex 本机分析（使用已登录账户）</option><option value="openai_responses">OpenAI Responses</option><option value="openai_chat">OpenAI-compatible Chat</option></select></label>
+              <label>温度<input id="profile-temperature" type="number" min="0" max="2" step="0.1" value="0.3"></label>
+              <label>最大输入 Token<input id="profile-context-tokens" type="number" min="8000" max="1000000" value="64000"></label>
+              <label>输出正文预算（字）<input id="profile-output-chars" type="number" min="0" max="50000" value="50000"></label>
+              <label>API输出Token上限（含思考）<input id="profile-tokens" type="number" min="0" max="128000" value="6000"></label>
+              <label>调用超时秒数<input id="profile-timeout" type="number" min="30" max="1800" value="120"></label>
+            </div>
+            <label class="check"><input type="checkbox" id="profile-enabled" checked> 启用此模型</label>
+            <div class="key-box">
+              <div><b>API Key</b><small id="key-status">尚未保存</small></div>
+              <input id="profile-key" type="password" autocomplete="new-password" placeholder="仅保存到 macOS Keychain">
+            </div>
+            <div class="form-actions">
+              <button type="button" class="button danger" id="delete-key">删除密钥</button>
+              <button type="submit" class="button primary">保存配置</button>
+            </div>
+            <p class="security-note">密钥不会返回前端、不写 SQLite；模型名不受预设限制，可填写你有权限调用的任意模型。</p>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script src="./demo-adapter.js?v=20261220d"></script>
+  <script src="./app.js?v=20261220d"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "企业基本面研究与估值"
+  short_description: "上市公司基本面、行业范式、市场分歧与自由现金流估值研究"
+  default_prompt: "使用 $enterprise-fundamental-research-skill 对指定上市公司开展可追溯的基本面研究与估值分析。"
