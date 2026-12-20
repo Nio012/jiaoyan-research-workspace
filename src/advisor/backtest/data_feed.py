@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import json
 import math
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from advisor.analysis.horizon_industry_flow import default_etf_db_path
 from advisor.analysis.stock_quant_anchors import _clean_code6, fetch_stock_daily_klines
+from advisor.web.data_freshness import can_reuse_tier1_a_share, shanghai_now
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _extract_digits6(raw: str) -> str:
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    return digits[:6] if len(digits) >= 6 else ""
 
 
 @dataclass
@@ -17,22 +29,55 @@ class PanelData:
 
     dates: list[str]
     assets: dict[str, dict[str, Any]]  # code -> meta {name, category, sub_category, asset_type}
-    # code -> list[float | None] aligned with `dates`
     close: dict[str, list[float | None]]
     open_px: dict[str, list[float | None]] = field(default_factory=dict)
     high_px: dict[str, list[float | None]] = field(default_factory=dict)
     low_px: dict[str, list[float | None]] = field(default_factory=dict)
     volume: dict[str, list[float | None]] = field(default_factory=dict)
-    # 严禁将向前填充的停牌日当作可交易日：仅当当日真实有成交/披露行情时为 True
+    # 严禁将停牌/未上市日当作可交易日；仅真实可交易日为 True
     tradable: dict[str, list[bool]] = field(default_factory=dict)
+    # 每日状态细分："ok" | "unlisted" | "suspended" | "missing_gap"
+    status_flags: dict[str, list[str]] = field(default_factory=dict)
     daily_flow_yi: dict[str, list[float | None]] = field(default_factory=dict)
     aum_yi: dict[str, list[float | None]] = field(default_factory=dict)
     benchmark_close: list[float | None] = field(default_factory=list)
     benchmark_name: str = "沪深300"
-    adjustment_method: str = "etf_acc_nav"
-    # 全局市场级序列（如宽基/行业主题 ETF 聚合每日净申赎）
+    adjustment_method: str = "ETF 累计净值(acc_nav)"
     market_series: dict[str, list[float | None]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+
+    def resolve_code(self, raw_code: str) -> str | None:
+        """统一解析标的代码（支持 300308 <-> 300308.SZ、588200.SH <-> 588200 双向规范匹配）。"""
+        key = str(raw_code or "").strip().upper()
+        if not key:
+            return None
+        if key in self.close:
+            return key
+        # 大小写无关精确匹配
+        for k in self.close:
+            if k.upper() == key:
+                return k
+        # 6 位数字匹配（消除股票后缀与 ETF 无后缀差异）
+        d6 = _extract_digits6(key)
+        if d6:
+            matches = [k for k in self.close if _extract_digits6(k) == d6]
+            if len(matches) == 1:
+                return matches[0]
+            if d6 in matches:
+                return d6
+            if matches:
+                return matches[0]
+        return None
+
+    def day_status(self, code: str, idx: int) -> str:
+        flags = self.status_flags.get(code)
+        if flags is not None and 0 <= idx < len(flags):
+            return flags[idx]
+        tr = self.tradable.get(code)
+        if tr is not None and 0 <= idx < len(tr):
+            return "ok" if tr[idx] else "suspended"
+        px = (self.close.get(code) or [None])[idx] if code in self.close else None
+        return "ok" if (px is not None and px > 0) else "unlisted"
 
     def idx_by_date(self, target_date: str) -> int:
         for i, d in enumerate(self.dates):
@@ -41,7 +86,7 @@ class PanelData:
         return len(self.dates) - 1
 
     def factor_value(self, code: str, idx: int, factor: str) -> float | None:
-        """在时间索引 idx（含当日，绝不读取 idx+1）计算任意常用因子值。"""
+        """在时间索引 idx（含当日，绝不读取 idx+1）计算任意常用因子值；窗口样本不足统一返回 None。"""
         series = self.close.get(code)
         if not series or idx < 0 or idx >= len(series):
             return None
@@ -55,7 +100,7 @@ class PanelData:
                 w = int(factor[4:-1])
             except ValueError:
                 return None
-            if idx < w:
+            if w <= 0 or idx < w:
                 return None
             base = series[idx - w]
             if base is None or base <= 0:
@@ -78,52 +123,54 @@ class PanelData:
             b_ret = (b_cur / b_base - 1.0) * 100.0
             return round(ret - b_ret, 4)
 
-        # 距过去 N 日高点回撤：dd_from_high_Nd（负数，如 -15.2 表示距高点跌 15.2%）
+        # 距过去 N 日高点回撤：dd_from_high_Nd（要求满窗口）
         if factor.startswith("dd_from_high_") and factor.endswith("d"):
             try:
                 w = int(factor[13:-1])
             except ValueError:
                 return None
-            start = max(0, idx - w + 1)
-            win = [x for x in series[start : idx + 1] if x is not None and x > 0]
-            if not win:
+            if w <= 0 or idx < w - 1:
+                return None
+            win = [x for x in series[idx - w + 1 : idx + 1] if x is not None and x > 0]
+            if len(win) < w:
                 return None
             hi = max(win)
             return round((cur / hi - 1.0) * 100.0, 4) if hi > 0 else None
 
-        # 过去 N 日年化波动率：vol_Nd
+        # 过去 N 日年化波动率：vol_Nd（要求满窗口）
         if factor.startswith("vol_") and factor.endswith("d"):
             try:
                 w = int(factor[4:-1])
             except ValueError:
                 return None
-            if idx < w:
+            if w < 2 or idx < w:
                 return None
             rets: list[float] = []
             for j in range(idx - w + 1, idx + 1):
                 p0, p1 = series[j - 1], series[j]
                 if p0 and p1 and p0 > 0:
                     rets.append(p1 / p0 - 1.0)
-            if len(rets) < max(5, w // 2):
+            if len(rets) < w:
                 return None
             mean_r = sum(rets) / len(rets)
             var = sum((r - mean_r) ** 2 for r in rets) / len(rets)
             return round(math.sqrt(var) * math.sqrt(252) * 100.0, 4)
 
-        # 过去 N 日累计申赎额（亿元）：flow_Nd_yi
+        # 过去 N 日累计申赎额（亿元）：flow_Nd_yi（严格满窗口，不足返回 None）
         if factor.startswith("flow_") and factor.endswith("d_yi"):
             try:
                 w = int(factor[5:-4])
             except ValueError:
                 return None
             flows = self.daily_flow_yi.get(code)
-            if not flows:
+            if not flows or w <= 0 or idx < w - 1:
                 return None
-            start = max(0, idx - w + 1)
-            vals = [x for x in flows[start : idx + 1] if x is not None]
-            return round(sum(vals), 4) if vals else None
+            vals = [x for x in flows[idx - w + 1 : idx + 1] if x is not None]
+            if len(vals) < w:
+                return None
+            return round(sum(vals), 4)
 
-        # 过去 N 日净申赎率（占期初 AUM %）：flow_Nd_pct
+        # 过去 N 日净申赎率（占期初 AUM %）：flow_Nd_pct（严格满窗口，不足返回 None）
         if factor.startswith("flow_") and factor.endswith("d_pct"):
             try:
                 w = int(factor[5:-5])
@@ -131,7 +178,7 @@ class PanelData:
                 return None
             net_yi = self.factor_value(code, idx, f"flow_{w}d_yi")
             aums = self.aum_yi.get(code)
-            if net_yi is None or not aums:
+            if net_yi is None or not aums or idx < w - 1:
                 return None
             base_idx = max(0, idx - w)
             base_aum = aums[base_idx] or aums[idx]
@@ -142,13 +189,13 @@ class PanelData:
         return None
 
     def market_factor(self, idx: int, factor: str) -> float | None:
-        """计算市场级过滤信号（如 broad_flow_20d_yi, sector_flow_20d_yi, sector_flow_60d_yi, hs300_ret_20d）。"""
+        """计算市场级过滤信号；窗口样本不足严格返回 None。"""
         if factor.startswith("hs300_ret_") and factor.endswith("d"):
             try:
                 w = int(factor[10:-1])
             except ValueError:
                 return None
-            if idx < w or len(self.benchmark_close) <= idx:
+            if w <= 0 or idx < w or len(self.benchmark_close) <= idx:
                 return None
             b0, b1 = self.benchmark_close[idx - w], self.benchmark_close[idx]
             return round((b1 / b0 - 1.0) * 100.0, 4) if (b0 and b1 and b0 > 0) else None
@@ -160,20 +207,56 @@ class PanelData:
                 except ValueError:
                     return None
                 arr = self.market_series.get(series_key)
-                if not arr or idx >= len(arr):
+                if not arr or w <= 0 or idx < w - 1 or idx >= len(arr):
                     return None
-                start = max(0, idx - w + 1)
-                vals = [x for x in arr[start : idx + 1] if x is not None]
-                return round(sum(vals), 4) if vals else None
+                vals = [x for x in arr[idx - w + 1 : idx + 1] if x is not None]
+                if len(vals) < w:
+                    return None
+                return round(sum(vals), 4)
         return None
 
 
 class BacktestDataFeed:
-    """统一加载本地 ETF 3 年日频库 + 任意 A 股/ETF 5 年前复权日线，构造成无未来函数 PanelData。"""
+    """统一加载本地 ETF 3 年日频库 + 任意 A 股/ETF 5 年后复权日线（含本地收盘缓存），构造成无未来函数 PanelData。"""
 
     def __init__(self, project_root: Path | None = None, etf_db_path: Path | None = None) -> None:
         self.project_root = project_root
         self.etf_db_path = etf_db_path or default_etf_db_path(project_root)
+
+    def _kline_cache_path(self, key: str, adjust: str) -> Path | None:
+        if self.project_root is None:
+            return None
+        cache_dir = Path(self.project_root) / "data_cache" / "raw" / "backtest_klines"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        safe = key.replace(".", "_").upper()
+        return cache_dir / f"{safe}_{adjust or 'raw'}.json"
+
+    def _fetch_stock_hfq_cached(self, key: str, *, years: int = 3) -> list[dict[str, Any]]:
+        """个股 HFQ 后复权日线带本地 Tier-1 缓存（收盘后复用、避免同步请求线程反复打外网）。"""
+        cache_path = self._kline_cache_path(key, "hfq")
+        now = shanghai_now()
+        if cache_path is not None and cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                reusable, _ = can_reuse_tier1_a_share(cached.get("fetched_at"), now, refresh_mode="smart")
+                if reusable and isinstance(cached.get("klines"), list) and len(cached["klines"]) >= 30:
+                    return cached["klines"]
+            except (OSError, json.JSONDecodeError):
+                pass
+        if os.environ.get("ADVISOR_DATA_MODE", "").lower() == "mock":
+            return []
+        pts = fetch_stock_daily_klines(key, years=years, adjust="hfq")
+        if pts and cache_path is not None:
+            try:
+                tmp = cache_path.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"code": key, "adjust": "hfq", "fetched_at": now.isoformat(timespec="seconds"), "klines": pts}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
+        return pts
 
     def load_etf_universe(
         self,
@@ -231,15 +314,16 @@ class BacktestDataFeed:
             n = len(dates)
             close_map: dict[str, list[float | None]] = {}
             tradable_map: dict[str, list[bool]] = {}
+            status_map: dict[str, list[str]] = {}
             flow_map: dict[str, list[float | None]] = {}
             aum_map: dict[str, list[float | None]] = {}
             assets_out: dict[str, dict[str, Any]] = {}
+            warnings: list[str] = []
             broad_daily = [0.0] * n
             sector_daily = [0.0] * n
 
             for c, pts in raw_by_code.items():
                 meta = all_meta.get(c) or {"code": c, "name": c, "category": "", "sub_category": ""}
-                # 自动单位归一化（与第一阶段保持一致，兼容 QDII 最新日 nav=None）
                 ref_pt = next((p for p in reversed(pts) if p["shares"] > 0 and p["nav"] > 0 and p["aum"] > 0), None)
                 if ref_pt is not None:
                     aum_is_yuan = ref_pt["aum"] > 1e6
@@ -253,10 +337,12 @@ class BacktestDataFeed:
                 use_acc = sum(1 for p in pts if p["acc_nav"] > 0) >= len(pts) * 0.7
                 c_arr: list[float | None] = [None] * n
                 tr_arr: list[bool] = [False] * n
+                st_arr: list[str] = ["unlisted"] * n
                 f_arr: list[float | None] = [None] * n
                 a_arr: list[float | None] = [None] * n
 
                 prev_sh = 0.0
+                first_valid_idx: int | None = None
                 for p in pts:
                     idx = date_to_idx.get(p["date"])
                     if idx is None:
@@ -265,6 +351,9 @@ class BacktestDataFeed:
                     if px > 0:
                         c_arr[idx] = round(px, 5)
                         tr_arr[idx] = True
+                        st_arr[idx] = "ok"
+                        if first_valid_idx is None:
+                            first_valid_idx = idx
                     aum_v = p["aum"] / 1e8 if aum_is_yuan else p["aum"]
                     if aum_v > 0:
                         a_arr[idx] = round(aum_v, 3)
@@ -280,14 +369,19 @@ class BacktestDataFeed:
                     elif meta.get("category") == "行业主题":
                         sector_daily[idx] += flow_v
 
-                # 仅向前填充缺失交易日估值（停牌/QDII T+1），tr_arr 保持 False 严禁停牌假成交
+                # N5：区分“未上市(unlisted)”与“上市后净值缺口(missing_gap)”——数据缺口不应误判为真实停牌锁仓
                 last_px: float | None = None
                 last_aum: float | None = None
+                gap_days = 0
                 for i in range(n):
                     if c_arr[i] is not None:
                         last_px = c_arr[i]
-                    elif last_px is not None:
+                    elif first_valid_idx is not None and i > first_valid_idx and last_px is not None:
                         c_arr[i] = last_px
+                        st_arr[i] = "missing_gap"
+                        # 场内 ETF 库内偶发缺净值行（如 QDII T+1 延迟或节假日错日）属于数据缺口，不按停牌永久锁仓
+                        tr_arr[i] = True
+                        gap_days += 1
                     if a_arr[i] is not None:
                         last_aum = a_arr[i]
                     elif last_aum is not None:
@@ -299,6 +393,8 @@ class BacktestDataFeed:
                 if cat_set is not None and meta.get("category") not in cat_set and (code_set is None or c not in code_set):
                     include = False
                 if include:
+                    if gap_days >= 10:
+                        warnings.append(f"ETF {meta.get('name', c)}({c}) 存在 {gap_days} 个净值数据缺口日（已用前值延续，不按停牌锁仓）")
                     assets_out[c] = {
                         "code": c,
                         "name": meta.get("name", c),
@@ -308,6 +404,7 @@ class BacktestDataFeed:
                     }
                     close_map[c] = c_arr
                     tradable_map[c] = tr_arr
+                    status_map[c] = st_arr
                     flow_map[c] = f_arr
                     aum_map[c] = a_arr
 
@@ -316,6 +413,7 @@ class BacktestDataFeed:
                 assets=assets_out,
                 close=close_map,
                 tradable=tradable_map,
+                status_flags=status_map,
                 daily_flow_yi=flow_map,
                 aum_yi=aum_map,
                 benchmark_close=bench_close,
@@ -325,6 +423,7 @@ class BacktestDataFeed:
                     "broad_daily_flow_yi": [round(x, 3) for x in broad_daily],
                     "sector_daily_flow_yi": [round(x, 3) for x in sector_daily],
                 },
+                warnings=warnings,
             )
         finally:
             conn.close()
@@ -337,7 +436,7 @@ class BacktestDataFeed:
         end_date: str = "",
         years: int = 3,
     ) -> PanelData:
-        """支持任意 A 股代码 + 本地 ETF 代码混合加载成统一 PanelData（供自定义持仓组合压力测试与因子回测）。"""
+        """支持任意 A 股代码 + 本地 ETF 代码混合加载成统一 PanelData（个股后复权 HFQ + 本地缓存）。"""
         etf_panel = self.load_etf_universe(start_date=start_date, end_date=end_date)
         etf_codes_available = set(etf_panel.assets.keys())
 
@@ -358,8 +457,7 @@ class BacktestDataFeed:
 
         if remote_needed:
             with ThreadPoolExecutor(max_workers=min(6, len(remote_needed))) as pool:
-                # 严格遵循 RQAlpha/Qlib 复权铁律：收益率回测强制使用后复权 HFQ（杜绝减法前复权虚增高股息收益）
-                futs = {pool.submit(fetch_stock_daily_klines, key, years=years, adjust="hfq"): key for key, _ in remote_needed}
+                futs = {pool.submit(self._fetch_stock_hfq_cached, key, years=years): key for key, _ in remote_needed}
                 for fut, key in futs.items():
                     try:
                         pts = fut.result()
@@ -371,19 +469,17 @@ class BacktestDataFeed:
                     else:
                         warnings.append(f"{key} 未获取到历史日线")
 
-        # 确定公共交易日时间轴
         if etf_panel.dates:
             dates = list(etf_panel.dates)
             bench_close = list(etf_panel.benchmark_close)
             market_series = dict(etf_panel.market_series)
         else:
-            all_dates = sorted({
+            dates = sorted({
                 p["date"]
                 for pts in remote_klines.values()
                 for p in pts
                 if (not start_date or p["date"] >= start_date) and (not end_date or p["date"] <= end_date)
             })
-            dates = all_dates
             bench_close = [None] * len(dates)
             market_series = {}
 
@@ -399,6 +495,7 @@ class BacktestDataFeed:
         low_map: dict[str, list[float | None]] = {}
         vol_map: dict[str, list[float | None]] = {}
         tradable_map: dict[str, list[bool]] = {}
+        status_map: dict[str, list[str]] = {}
         flow_map: dict[str, list[float | None]] = {}
         aum_map: dict[str, list[float | None]] = {}
 
@@ -407,6 +504,7 @@ class BacktestDataFeed:
                 assets_out[key] = dict(etf_panel.assets[key])
                 close_map[key] = list(etf_panel.close[key])
                 tradable_map[key] = list(etf_panel.tradable.get(key) or [x is not None for x in close_map[key]])
+                status_map[key] = list(etf_panel.status_flags.get(key) or ["ok" if x is not None else "unlisted" for x in close_map[key]])
                 flow_map[key] = list(etf_panel.daily_flow_yi[key])
                 aum_map[key] = list(etf_panel.aum_yi[key])
             elif key in remote_klines:
@@ -416,6 +514,8 @@ class BacktestDataFeed:
                 l_arr: list[float | None] = [None] * n
                 v_arr: list[float | None] = [None] * n
                 tr_arr: list[bool] = [False] * n
+                st_arr: list[str] = ["unlisted"] * n
+                first_idx: int | None = None
                 for p in remote_klines[key]:
                     idx = date_to_idx.get(p["date"])
                     if idx is not None and p.get("close"):
@@ -425,13 +525,22 @@ class BacktestDataFeed:
                         l_arr[idx] = float(p["low"]) if p.get("low") else float(p["close"])
                         vol = float(p["volume"] or 0.0)
                         v_arr[idx] = vol
-                        tr_arr[idx] = vol > 0
+                        if first_idx is None:
+                            first_idx = idx
+                        if vol > 0:
+                            tr_arr[idx] = True
+                            st_arr[idx] = "ok"
+                        else:
+                            tr_arr[idx] = False
+                            st_arr[idx] = "suspended"
                 last_px: float | None = None
                 for i in range(n):
                     if c_arr[i] is not None:
                         last_px = c_arr[i]
-                    elif last_px is not None:
-                        c_arr[i] = last_px  # 仅冻结估值，tr_arr[i] 保持 False 严禁停牌成交
+                    elif first_idx is not None and i > first_idx and last_px is not None:
+                        c_arr[i] = last_px
+                        tr_arr[i] = False
+                        st_arr[i] = "suspended"
                 assets_out[key] = {"code": key, "name": key, "category": "自定义标的", "sub_category": "", "asset_type": "stock"}
                 close_map[key] = c_arr
                 open_map[key] = o_arr
@@ -439,6 +548,7 @@ class BacktestDataFeed:
                 low_map[key] = l_arr
                 vol_map[key] = v_arr
                 tradable_map[key] = tr_arr
+                status_map[key] = st_arr
 
         return PanelData(
             dates=dates,
@@ -449,6 +559,7 @@ class BacktestDataFeed:
             low_px=low_map,
             volume=vol_map,
             tradable=tradable_map,
+            status_flags=status_map,
             daily_flow_yi=flow_map,
             aum_yi=aum_map,
             benchmark_close=bench_close,

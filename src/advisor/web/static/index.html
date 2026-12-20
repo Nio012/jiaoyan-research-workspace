@@ -626,6 +626,7 @@
                 <select id="bt-nl-profile" title="可选大模型编译（默认离线确定性编译）"><option value="">离线快速解析（零延迟）</option></select>
                 <button class="button secondary" id="bt-nl-parse" type="button">✨ 编译为策略规则</button>
               </div>
+              <div class="ov-scope-notice" id="bt-nl-warnings" hidden style="margin-bottom:8px;"></div>
 
               <div class="bt-subhead">② 预设模板 &amp; 我的策略库（点击载入或加入 PK）</div>
               <div class="bt-tpl-list" id="bt-tpl-list"><div class="muted">正在加载策略模板…</div></div>
@@ -663,15 +664,16 @@
                 <span>支持最多 5 条任意自定义策略与沪深 300 基准同图叠加对比。</span>
               </div>
             </div>
-            <div class="bt-subhead">核心绩效对比表（含 60D / 120D 滚动持有胜率与费率损耗）</div>
+            <div class="bt-subhead">核心绩效对比表（含 60D / 120D 胜率、现金占比、佣金/印花税与拦截统计）</div>
             <div class="table-wrap">
               <table class="ov-table compact">
                 <thead>
-                  <tr><th>策略名称</th><th>累计收益</th><th>年化收益</th><th>相对沪深300超额</th><th>夏普</th><th>最大回撤(区间)</th><th>60D胜率</th><th>120D胜率</th><th>年换手/费损</th></tr>
+                  <tr><th>策略名称</th><th>累计收益</th><th>年化收益</th><th>相对基准超额</th><th>夏普</th><th>最大回撤(区间)</th><th>60D胜率</th><th>120D胜率</th><th>平均现金</th><th>年换手/佣金/印花税</th><th>拦截单</th></tr>
                 </thead>
-                <tbody id="bt-metrics-tbody"><tr><td colspan="9" class="muted">尚未运行回测</td></tr></tbody>
+                <tbody id="bt-metrics-tbody"><tr><td colspan="11" class="muted">尚未运行回测</td></tr></tbody>
               </table>
             </div>
+            <div id="bt-audit-panel" style="margin-top:12px;"></div>
             <div class="panel-head" style="margin-top:14px;">
               <div class="bt-subhead" style="margin:0;">逐次调仓与持仓明细（严格 T+1 执行记录）</div>
               <select id="bt-rebal-select" class="mini-select"><option value="0">暂无调仓记录</option></select>
@@ -791,6 +793,6 @@
     </div>
   </div>
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=20261221b"></script>
+  <script src="/app.js?v=20261221c"></script>
 </body>
 </html>

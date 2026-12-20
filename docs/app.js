@@ -2559,8 +2559,14 @@ function renderBacktestSvgChart(results) {
   }).join("");
 
   const benchRef = valid[0].curve;
-  const benchPts = benchRef.dates.map((d, i) => `${xOf(d).toFixed(1)},${yOf(benchRef.benchmark_nav[i]).toFixed(1)}`).join(" ");
-  const benchPath = `<polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4" points="${benchPts}"/>`;
+  const benchArr = Array.isArray(benchRef.benchmark_nav) ? benchRef.benchmark_nav : [];
+  const validBenchPts = benchRef.dates
+    .map((d, i) => (Number.isFinite(benchArr[i]) ? `${xOf(d).toFixed(1)},${yOf(benchArr[i]).toFixed(1)}` : null))
+    .filter(Boolean);
+  const hasBench = validBenchPts.length >= 2;
+  const benchPath = hasBench
+    ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4" points="${validBenchPts.join(" ")}"/>`
+    : "";
 
   const lines = valid.map((r, idx) => {
     const color = BT_COLORS[idx % BT_COLORS.length];
@@ -2573,9 +2579,12 @@ function renderBacktestSvgChart(results) {
     return `<text x="${xOf(d).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(d)}</text>`;
   }).join("");
 
+  const lastBenchVal = [...benchArr].reverse().find((v) => Number.isFinite(v));
   const legend = [
     ...valid.map((r, i) => `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:${BT_COLORS[i % BT_COLORS.length]};"></i><b>${esc(r.name)}</b> (${r.curve.nav[r.curve.nav.length - 1].toFixed(3)})</span>`),
-    `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:#94a3b8;"></i>${esc(benchRef.benchmark_name || "沪深300")}基准 (${benchRef.benchmark_nav[benchRef.benchmark_nav.length - 1].toFixed(3)})</span>`,
+    hasBench && Number.isFinite(lastBenchVal)
+      ? `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:#94a3b8;"></i>${esc(benchRef.benchmark_name || "沪深300")}基准 (${lastBenchVal.toFixed(3)})</span>`
+      : `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:#cbd5e1;"></i>无有效基准曲线</span>`,
   ].join("");
 
   wrap.innerHTML = `<div class="bt-legend">${legend}</div>
@@ -2600,6 +2609,44 @@ function renderBacktestRebalances(index) {
         </tr>`;
       }).join("")
     : '<tr><td colspan="5" class="muted">无调仓记录</td></tr>';
+}
+
+function renderBacktestAuditPanel(results) {
+  const host = $("#bt-audit-panel");
+  if (!host) return;
+  const blocks = (results || []).map((r) => {
+    if (r.error) return "";
+    const warns = Array.isArray(r.warnings) ? r.warnings : [];
+    const blocked = Array.isArray(r.blocked_orders) ? r.blocked_orders : [];
+    const blockedCount = r.blocked_orders_count || blocked.length || 0;
+    const metaTags = [
+      `复权口径：${r.adjustment_method || "未标注"}`,
+      `执行口径：${r.execution_convention || r.execution_mode || "T+1"}`,
+      `交易日数：${(r.metrics && r.metrics.trading_days) ?? "—"}`,
+      `拦截单：${blockedCount} 笔`,
+    ].map((t) => `<span class="tag" style="margin-right:6px;">${esc(t)}</span>`).join("");
+    const warnHtml = warns.length
+      ? `<div style="margin-top:6px;font-size:12px;color:#b45309;"><b>回测提示：</b>${warns.map((w) => esc(w)).join("；")}</div>`
+      : "";
+    const blockedHtml = blocked.length
+      ? `<details style="margin-top:6px;">
+          <summary style="cursor:pointer;font-size:12px;color:#991b1b;">查看被拦截订单明细（共 ${blockedCount} 笔，展示最近 ${blocked.length} 笔）</summary>
+          <div class="table-wrap" style="max-height:180px;overflow-y:auto;margin-top:6px;">
+            <table class="ov-table compact">
+              <thead><tr><th>执行日</th><th>代码</th><th>方向</th><th>拦截原因</th></tr></thead>
+              <tbody>${blocked.map((b) => `<tr><td>${esc(b.date)}</td><td>${esc(b.code)}</td><td>${esc(b.side === "buy" ? "买入" : "卖出")}</td><td>${esc(b.reason)}</td></tr>`).join("")}</tbody>
+            </table>
+          </div>
+        </details>`
+      : "";
+    return `<div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;background:#f8fafc;">
+      <div style="font-size:12.5px;margin-bottom:4px;"><b>${esc(r.name)}</b> · 口径与风控审计</div>
+      <div>${metaTags}</div>
+      ${warnHtml}
+      ${blockedHtml}
+    </div>`;
+  }).filter(Boolean).join("");
+  host.innerHTML = blocks;
 }
 
 async function runBacktestAction() {
@@ -2627,23 +2674,35 @@ async function runBacktestAction() {
     state.lastBacktestResults = results;
     if ($("#bt-bias-notice") && res.bias_notice) $("#bt-bias-notice").textContent = res.bias_notice;
     renderBacktestSvgChart(results);
+    const fmtOrDash = (val, signed = true, suffix = "%") => {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+      return signed ? fmtSigned(val, 2, suffix) : `${Number(val).toFixed(2)}${suffix}`;
+    };
     $("#bt-metrics-tbody").innerHTML = results.map((r, idx) => {
-      if (r.error) return `<tr><td><b>${esc(r.name)}</b></td><td colspan="8" class="c-down">${esc(r.error)}</td></tr>`;
+      if (r.error) return `<tr><td><b>${esc(r.name)}</b></td><td colspan="10" class="c-down">${esc(r.error)}</td></tr>`;
       const m = r.metrics || {};
-      const retCls = (m.total_return_pct || 0) >= 0 ? "c-up" : "c-down";
-      const exCls = (m.excess_return_pct || 0) >= 0 ? "c-up" : "c-down";
+      const retCls = m.total_return_pct == null ? "" : (m.total_return_pct >= 0 ? "c-up" : "c-down");
+      const cagrCls = m.cagr_pct == null ? "" : (m.cagr_pct >= 0 ? "c-up" : "c-down");
+      const exCls = m.excess_return_pct == null ? "" : (m.excess_return_pct >= 0 ? "c-up" : "c-down");
+      const mddText = m.max_drawdown_pct != null ? fmtSigned(m.max_drawdown_pct, 2, "%") : "—";
+      const mddPeriod = m.max_drawdown_period ? esc(m.max_drawdown_period) : "—";
+      const stampDrag = m.stamp_duty_drag_pct != null ? m.stamp_duty_drag_pct : 0;
+      const blockedCnt = r.blocked_orders_count || 0;
       return `<tr>
         <td><i class="bt-legend-dot" style="background:${BT_COLORS[idx % BT_COLORS.length]};margin-right:5px;"></i><b>${esc(r.name)}</b></td>
-        <td class="${retCls}"><b>${fmtSigned(m.total_return_pct, 2, "%")}</b></td>
-        <td class="${retCls}">${fmtSigned(m.cagr_pct, 2, "%")}</td>
-        <td class="${exCls}">${fmtSigned(m.excess_return_pct, 2, "%")}</td>
-        <td>${m.sharpe ?? "--"}</td>
-        <td class="c-down">${fmtSigned(m.max_drawdown_pct, 2, "%")}<br><small class="muted">${esc(m.max_drawdown_period || "")}</small></td>
-        <td>${m.win_rate_60d_pct != null ? m.win_rate_60d_pct + "%" : "--"}</td>
-        <td>${m.win_rate_120d_pct != null ? m.win_rate_120d_pct + "%" : "--"}</td>
-        <td><small>${m.ann_turnover_pct ?? "--"}% / -${m.total_fee_drag_pct ?? 0}%</small></td>
+        <td class="${retCls}"><b>${fmtOrDash(m.total_return_pct, true, "%")}</b></td>
+        <td class="${cagrCls}">${fmtOrDash(m.cagr_pct, true, "%")}</td>
+        <td class="${exCls}">${fmtOrDash(m.excess_return_pct, true, "%")}</td>
+        <td>${m.sharpe != null ? m.sharpe : "—"}</td>
+        <td class="${(m.max_drawdown_pct || 0) < 0 ? "c-down" : ""}">${mddText}<br><small class="muted">${mddPeriod}</small></td>
+        <td>${m.win_rate_60d_pct != null ? m.win_rate_60d_pct + "%" : "—"}</td>
+        <td>${m.win_rate_120d_pct != null ? m.win_rate_120d_pct + "%" : "—"}</td>
+        <td>${m.avg_cash_pct != null ? m.avg_cash_pct + "%" : "—"}</td>
+        <td><small>${m.ann_turnover_pct != null ? m.ann_turnover_pct + "%" : "—"} / -${m.total_fee_drag_pct ?? 0}% / 税-${stampDrag}%</small></td>
+        <td>${blockedCnt > 0 ? `<span class="c-down"><b>${blockedCnt}</b></span>` : "0"}</td>
       </tr>`;
     }).join("");
+    renderBacktestAuditPanel(results);
     const sel = $("#bt-rebal-select");
     if (sel) {
       sel.innerHTML = results.map((r, i) => `<option value="${i}">${esc(r.name)}（${r.rebalance_count || 0}次调仓）</option>`).join("");
@@ -2670,7 +2729,18 @@ function bindBacktestEvents() {
           body: JSON.stringify({ text, profile_id: $("#bt-nl-profile")?.value || "" }),
         });
         $("#bt-spec-json").value = JSON.stringify(res.spec, null, 2);
-        toast(`已解析为标准策略规则（编译器：${res.compiler}），可直接加入 PK 或微调参数`);
+        const warnEl = $("#bt-nl-warnings");
+        const warns = Array.isArray(res.unparsed_warnings) ? res.unparsed_warnings : [];
+        if (warnEl) {
+          if (warns.length) {
+            warnEl.hidden = false;
+            warnEl.textContent = `解析提醒：${warns.join("；")}`;
+          } else {
+            warnEl.hidden = true;
+            warnEl.textContent = "";
+          }
+        }
+        toast(warns.length ? `已编译（含 ${warns.length} 条解析提醒，请核对 JSON）` : `已解析为标准策略规则（编译器：${res.compiler}）`);
       } catch (err) {
         toast(err.message, true);
       }

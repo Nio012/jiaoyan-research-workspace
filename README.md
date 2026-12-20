@@ -30,7 +30,10 @@
    - 内置 `skills/enterprise-fundamental-research-skill/` 全链路方法论：商业模式估值锚前置适配、TAM/SAM/SOM 三层空间漏斗、单季/累计双口径真利润穿透、真实净现金与现金跑道、加权 ASP 与上下游剪刀差、资本配置审计、一致预期新鲜度、筹码流动性与 A/H 折溢价、无未来函数日频估值分位、PE 压缩/港股流动性折价/逐管线 rNPV 压力测试。
    - 支持本地上传年报/季报/招股书 PDF/Word/TXT 作为一级来源材料，支持粗读模型 + 精读模型双阶段协作。
 4. **行业产业链研究、观点记忆库、无缝「⇄ ETF 申赎」大窗口切换**
-5. **多引擎推理接入（全部自带账号/密钥）**
+5. **通用策略回测引擎（StrategySpec + 自然语言编译 + 多策略同图 PK）**
+   - 严格防未来函数（信号日收盘算信号、T+1 成交；纯个股组合走 T+1 开盘价两段收益拆分，ETF 及混合组合统一 T+1 收盘价口径）、个股后复权（HFQ）本地缓存、A 股卖出 `5 bps` 印花税、停牌/一字涨跌停拦截与非杠杆约束（持仓合计恒 `≤ 100%`）。
+   - **本地 ETF 历史库说明**：`sector_etf` / `broad_etf` 策略默认读取配套项目 `../etf_flow_dashboard/data/etf_flow.db`（亦可通过环境变量 `ETF_FLOW_DB_PATH` 指定路径）。若仅克隆本仓库而未安装配套 ETF 库，仍可直接运行 `custom`（个股后复权）回测，或运行 `tests/test_backtest_engine.py` 中的离线合成 SQLite/面板测试。
+6. **多引擎推理接入（全部自带账号/密钥）**
    - 支持任意 **OpenAI / OpenAI-compatible** 接口（DeepSeek、Gemini 官方 API、阿里百炼、GLM 等）；
    - 支持本机已登录 CLI 引擎：**Antigravity CLI（`agy_cli`）** 与 **Codex CLI（`codex_cli`）**，免填 API Key。
 
