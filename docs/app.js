@@ -175,7 +175,7 @@ function toast(message, error = false) {
   el.textContent = message;
   el.className = `toast show${error ? " error" : ""}`;
   clearTimeout(window._toast);
-  window._toast = setTimeout(() => { el.className = "toast"; }, 2800);
+  window._toast = setTimeout(() => { el.className = "toast"; }, error ? 7000 : 3200);
 }
 
 async function copyMarkdown(text, label = "报告") {
@@ -1046,10 +1046,16 @@ async function generateStockReport() {
   const researchMode = $("#stock-research-mode").value;
   const focus = $("#stock-focus").value.trim();
   const button = $("#generate-stock-report");
+  const statusEl = $("#stock-run-status");
   if (!stockCode) return toast("请输入股票代码（支持 6 位 A股或港股如 02509.HK）", true);
   if (!profile) return toast("请选择个股分析模型", true);
   button.disabled = true;
   button.textContent = "生成中…";
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.style.color = "";
+    statusEl.textContent = `正在为「${stockCode}」采集实时数据与财报并调用模型分析…`;
+  }
   try {
     const run = await startFreshResearch("stock", {
       stock_code: stockCode,
@@ -1062,8 +1068,15 @@ async function generateStockReport() {
     state.stock_reports = await api("/api/stocks/reports");
     renderStockReports();
     await openStockReport(run.report_id);
-    toast(run.status === "completed_with_gaps" ? "个股研究已生成，数据缺口已明确标注" : "个股基本面研究已生成并保存");
+    const doneMsg = run.status === "completed_with_gaps" ? "个股研究已生成，数据缺口已明确标注" : "个股基本面研究已生成并保存";
+    if (statusEl) statusEl.textContent = doneMsg;
+    toast(doneMsg);
   } catch (error) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.style.color = "#b91c1c";
+      statusEl.textContent = `生成失败：${error.message}`;
+    }
     toast(error.message, true);
   } finally {
     button.disabled = false;
@@ -1171,17 +1184,30 @@ async function generateIndustryReport() {
   const profile = $("#industry-profile").value;
   const focus = $("#chain-focus").value.trim();
   const button = $("#generate-industry-report");
+  const statusEl = $("#industry-run-status");
   if (!chainName) return toast("请输入产业链名称", true);
   if (!profile) return toast("请选择产业链研究模型", true);
   button.disabled = true;
   button.textContent = "生成中…";
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.style.color = "";
+    statusEl.textContent = `正在为「${chainName}」采集行业与海外数据并调用模型推演…`;
+  }
   try {
     const run = await startFreshResearch("industry", { chain_name: chainName, depth, profile_id: profile, focus }, button);
     state.industry_reports = await api("/api/industry/reports");
     renderIndustryReports();
     await openIndustryReport(run.report_id);
-    toast(run.status === "completed_with_gaps" ? "产业链研究已生成，数据缺口已明确标注" : "产业链研究已生成并保存");
+    const doneMsg = run.status === "completed_with_gaps" ? "产业链研究已生成（存在部分数据缺口，已在报告前提标注）" : "产业链研究已生成并保存";
+    if (statusEl) statusEl.textContent = doneMsg;
+    toast(doneMsg);
   } catch (error) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.style.color = "#b91c1c";
+      statusEl.textContent = `生成失败：${error.message}`;
+    }
     toast(error.message, true);
   } finally {
     button.disabled = false;

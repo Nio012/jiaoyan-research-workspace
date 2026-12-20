@@ -59,23 +59,48 @@ class IndustryChainService:
             "ideas": self.db.latest_context(report_limit=0, idea_limit=20).get("ideas") or [],
         }
 
+    @staticmethod
+    def _compact_payload(value: Any, max_chars: int = 8000) -> Any:
+        """Trim bloated rawTable/duplicate fields from upstream payloads so LLM context stays focused and fast."""
+        def _strip(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                out = {}
+                for k, v in obj.items():
+                    if k in {"rawTable", "raw", "requestId", "traceId"} and ("table" in obj or "data" in obj or "dataTableDTOList" in obj):
+                        continue
+                    out[k] = _strip(v)
+                return out
+            if isinstance(obj, list):
+                return [_strip(x) for x in obj[:30]]
+            if isinstance(obj, str) and len(obj) > 1200:
+                return obj[:1200] + "…(已截断)"
+            return obj
+
+        cleaned = _strip(value)
+        raw = json.dumps(cleaned, ensure_ascii=False)
+        if len(raw) <= max_chars:
+            return cleaned
+        return {"truncated": True, "summary_preview": raw[:max_chars] + "…(数据过长已压缩)"}
+
     def _input_from_sealed_snapshot(self, snapshot: dict[str, Any], chain_name: str, focus: str) -> dict[str, Any]:
         items = snapshot_items_by_key(snapshot)
 
-        def payload(key: str) -> dict[str, Any]:
+        def payload(key: str, limit: int = 7000) -> Any:
             item = items.get(key) or {}
             value = item.get("normalized_payload")
-            return value if isinstance(value, dict) else {}
+            if not isinstance(value, dict):
+                return {}
+            return self._compact_payload(value, max_chars=limit)
 
         return {
             "snapshot_id": snapshot["id"],
             "chain_name": chain_name,
             "focus": focus,
-            "industry_cache": payload("industry.market"),
-            "overseas_cache": payload("industry.overseas_mapping"),
-            "constituents": payload("industry.constituents"),
-            "reports": payload("industry.reports"),
-            "news_and_policy": payload("industry.news_and_policy"),
+            "industry_cache": payload("industry.market", 7000),
+            "overseas_cache": payload("industry.overseas_mapping", 5000),
+            "constituents": payload("industry.constituents", 7000),
+            "reports": payload("industry.reports", 6000),
+            "news_and_policy": payload("industry.news_and_policy", 6000),
             "data_gaps": snapshot.get("data_gaps") or [],
             "ideas": self.db.latest_context(report_limit=0, idea_limit=20).get("ideas") or [],
         }

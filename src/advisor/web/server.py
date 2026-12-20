@@ -103,6 +103,15 @@ class AdvisorWebApp:
         self.jobs = DataJobManager(project_root, self.db, self.secrets)
         self._research_threads: dict[str, threading.Thread] = {}
         self._research_lock = threading.Lock()
+        for run in self.db.list_research_runs(limit=30):
+            if run.get("status") in {"queued", "running"}:
+                self.db.update_research_run(
+                    run["id"],
+                    status="failed",
+                    stage="failed",
+                    error_message="服务重启前任务被中断，请重新点击生成",
+                    finished_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
+                )
         self.db.sync_reports(project_root)
 
     def _research_spec(self, module: str, body: dict[str, Any]) -> tuple[dict[str, Any], str, str]:

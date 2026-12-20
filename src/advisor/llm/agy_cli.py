@@ -104,6 +104,9 @@ def _complete_once(
             "You are the final research synthesis engine for 椒盐研究. "
             "Use strictly Simplified Chinese with full-width Chinese punctuation. "
             "Use the supplied evidence and conversation as primary input; state missing evidence and uncertainty explicitly. "
+            "CRITICAL EXECUTION RULES: Read ONLY the single staged file `research_input.json` once. "
+            "Do NOT run shell commands, do NOT call web search, browser, or MCP tools, and do NOT invoke subagents. "
+            "Complete the full synthesis directly in a single turn without extra tool loops. "
             + (
                 "Return a single valid JSON object only, with no markdown code fences.\n\n"
                 if response_format == "json"
@@ -116,6 +119,8 @@ def _complete_once(
             "--output-format",
             "json",
             "--disable-slash-commands",
+            "--effort",
+            str(profile.get("effort") or "medium"),
             "--print-timeout",
             f"{int(limit)}s",
         ]
