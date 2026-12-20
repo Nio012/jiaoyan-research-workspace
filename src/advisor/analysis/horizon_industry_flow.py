@@ -148,11 +148,14 @@ def compute_etf_multi_horizon_flows(
         min_date = dates[-1]
         latest_date = dates[0]
 
+        daily_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(etf_daily)").fetchall()}
+        has_acc_nav = "acc_nav" in daily_cols
+        select_cols = "code, trade_date, shares, nav, acc_nav, aum" if has_acc_nav else "code, trade_date, shares, nav, aum"
         daily_rows = conn.execute(
-            """SELECT code, trade_date, shares, nav, aum
-               FROM etf_daily
-               WHERE trade_date >= ?
-               ORDER BY code ASC, trade_date ASC""",
+            f"""SELECT {select_cols}
+                FROM etf_daily
+                WHERE trade_date >= ?
+                ORDER BY code ASC, trade_date ASC""",
             (min_date,),
         ).fetchall()
 
@@ -162,6 +165,7 @@ def compute_etf_multi_horizon_flows(
                 "date": str(r["trade_date"]),
                 "shares": float(r["shares"] or 0.0),
                 "nav": float(r["nav"] or 0.0),
+                "acc_nav": float(r["acc_nav"] or 0.0) if has_acc_nav else 0.0,
                 "aum": float(r["aum"] or 0.0),
             })
 
@@ -194,7 +198,8 @@ def compute_etf_multi_horizon_flows(
                     daily_flows_yi.append(0.0)
 
             aum_yi_series = [(p["aum"] / 1e8 if aum_is_yuan else p["aum"]) for p in pts]
-            nav_series = [p["nav"] for p in pts if p["nav"] > 0]
+            acc_series = [p["acc_nav"] for p in pts if p.get("acc_nav", 0.0) > 0]
+            nav_series = acc_series if len(acc_series) >= len(pts) * 0.7 else [p["nav"] for p in pts if p["nav"] > 0]
             item: dict[str, Any] = {
                 "code": code,
                 "name": (meta_by_code.get(code) or {}).get("name", code),

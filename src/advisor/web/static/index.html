@@ -34,6 +34,7 @@
       <div class="top-actions">
         <span class="pipeline-pill" id="topbar-pipeline-pill" title="55 行业与海外数据管线状态">管线待命</span>
         <span class="status-dot"><i></i>本地数据库</span>
+        <button class="button secondary mini" id="open-usage-guide" title="查看 60–120 日持股节奏与工作台使用建议">使用指引</button>
         <button class="button secondary mini" id="open-etf-window" title="在独立浏览器标签页打开 ETF 申赎面板（双开对照）">独立打开 ETF ↗</button>
         <button class="button secondary mini" id="sync-reports" title="扫描本地报告目录并同步归档">同步归档</button>
       </div>
@@ -313,6 +314,7 @@
               <div><span class="eyebrow">PORTFOLIO HEALTH &amp; WATCHLIST</span><h2>核心观察池 · 组合角色与证伪红线体检</h2></div>
               <div class="ov-synth-tools">
                 <span class="ov-weight-badge" id="ov-weight-summary">合计目标权重 0%</span>
+                <button class="button primary mini" id="ov-wl-quant-check" title="并发体检观察池所有标的的 5 年估值分位、90 日盈利预期修正与未来 120 日限售解禁风险">⚡ 一键量化排雷</button>
                 <button class="button secondary mini" id="ov-toggle-wl-form">＋ 添加/更新标的</button>
               </div>
             </div>
@@ -334,8 +336,8 @@
               <div class="form-actions"><button type="submit" class="button primary mini">保存至观察池</button></div>
             </form>
             <div class="table-wrap"><table class="ov-table">
-              <thead><tr><th>标的</th><th>组合角色</th><th>目标权重</th><th>因子暴露</th><th>核心逻辑与估值区</th><th>硬证伪红线</th><th>操作</th></tr></thead>
-              <tbody id="ov-wl-tbody"><tr><td colspan="7">正在加载观察池…</td></tr></tbody>
+              <thead><tr><th>标的</th><th>组合角色</th><th>目标权重</th><th>因子暴露</th><th>60–120 日量化排雷（分位/预期/解禁）</th><th>核心逻辑与估值区</th><th>硬证伪红线</th><th>操作</th></tr></thead>
+              <tbody id="ov-wl-tbody"><tr><td colspan="8">正在加载观察池…</td></tr></tbody>
             </table></div>
           </div>
         </div>
@@ -421,6 +423,7 @@
                 <small id="stock-upload-status">上传后会保存到本地 cninfo 缓存，并在后续个股分析中作为一级来源材料读取。</small>
               </div>
               <label>数据刷新策略<select id="stock-refresh-mode"><option value="smart" selected>智能分层（收盘/财报复用 · 公告必刷）</option><option value="force_all">强制全量重刷（忽略本地缓存）</option></select></label>
+              <button class="button secondary wide" id="stock-quick-check" style="margin-bottom:6px;">⚡ 60–120 日量化体检 &amp; 同业对比（秒出）</button>
               <button class="button primary wide" id="generate-stock-report">采集并生成个股研究</button>
               <div id="stock-run-status" class="job-status" hidden></div>
               <small>生成前由本地 Python 调用 a-stock-data，抓取腾讯行情、新浪三张财务报表、通达信财务/F10、东财公司资料与巨潮公告；港股代码自动挂载港美股核验规范；各来源失败会单独标成数据缺口。</small>
@@ -433,6 +436,17 @@
                 <button class="button secondary mini" id="copy-stock-report" hidden>复制 Markdown</button>
               </div>
             </div>
+            <div class="quant-card" id="stock-quant-card" hidden></div>
+            <details class="ov-breakdown stock-tracking-box" id="stock-tracking-panel">
+              <summary>
+                <span>60D / 120D 历史个股报告事后验真看板（Post-Mortem）</span>
+                <button class="button secondary mini" id="stock-tracking-refresh" type="button">刷新验真</button>
+              </summary>
+              <div class="table-wrap" style="margin-top:8px;"><table class="ov-table compact">
+                <thead><tr><th>标的</th><th>基准日</th><th>基准价</th><th>20D收益</th><th>60D收益(超额)</th><th>120D收益(超额)</th><th>120D最大回撤</th><th>状态</th></tr></thead>
+                <tbody id="stock-tracking-tbody"><tr><td colspan="8" class="muted">点击「刷新验真」计算历史报告 20D/60D/120D 真实表现</td></tr></tbody>
+              </table></div>
+            </details>
             <div class="markdown" id="stock-markdown">
               <div class="empty-state">
                 <b>个股基本面研究会在这里展开</b>
@@ -648,7 +662,59 @@
       </section>
     </main>
   </div>
+  <div class="ov-reader-modal" id="usage-guide-modal" hidden>
+    <div class="ov-reader-backdrop" id="usage-guide-backdrop"></div>
+    <div class="ov-reader-dialog" role="dialog" aria-modal="true" aria-label="椒盐研究使用指引">
+      <div class="ov-reader-head">
+        <div>
+          <span class="eyebrow">PLAYBOOK · 60-120D HORIZON</span>
+          <h2>椒盐研究 · 60–120 日投研工作台使用指引</h2>
+          <small class="muted">总览管资金与风控 · 行业与个股深研管基本面与估值 · 拒绝盘中噪音</small>
+        </div>
+        <button class="button secondary mini" id="usage-guide-close">关闭 (ESC)</button>
+      </div>
+      <div class="ov-reader-body usage-guide-body">
+        <div class="ov-scope-notice" style="margin-bottom:14px;">
+          <b>核心边界：</b>「决策总览」反映的是<b>资金面（宽基与行业 ETF 20/60/120 日申赎、55 行业资金与拥挤度）与动量状态</b>，不代表长期基本面改善；具体买卖与仓位决策请结合「行业研究」与「个股分析」的长期估值分位、盈利预期与解禁排雷综合判断。
+        </div>
+        <div class="guide-grid">
+          <div class="guide-step">
+            <span class="tag">Step 0 · 初次 10 分钟</span>
+            <h3>把真实持仓与日历录进总览</h3>
+            <ul>
+              <li>在「核心观察池」录入当前持仓、目标权重、风险因子标签（如北美 AI 算力 / 国产半导体 / 港股互联网）与硬证伪红线。</li>
+              <li>在「硬催化剂日历」录入关键解禁日、财报预告与海外云厂 Capex 节点。</li>
+            </ul>
+          </div>
+          <div class="guide-step">
+            <span class="tag">Step 1 · 工作日收盘 3 分钟</span>
+            <h3>智能分层速扫，不追盘中噪音</h3>
+            <ul>
+              <li>使用默认<b>智能分层（收盘复用 · 新闻必刷）</b>查看宽基 vs 行业 ETF 20/60/120 日资金流与政策快讯。</li>
+              <li>需要读综述时点「一键全量推演」→「独立页面阅读 ↗」宽屏查看；盘中不按单日涨跌折腾调仓。</li>
+            </ul>
+          </div>
+          <div class="guide-step">
+            <span class="tag">Step 2 · 每周末 20 分钟</span>
+            <h3>唯一调仓复盘窗口</h3>
+            <ul>
+              <li>切一次<b>强制全量重刷</b>，核对 55 行业 60–120 日排名与 120D 拥挤度预警。</li>
+              <li>在观察池点击<b>「⚡ 一键量化排雷」</b>，检查单一风险因子是否超过 40%、是否存在未来 120 日限售解禁红灯。</li>
+            </ul>
+          </div>
+          <div class="guide-step">
+            <span class="tag">Step 3 · 建仓 / 换仓 ≥5% 前</span>
+            <h3>先量化排雷，再深度研究</h3>
+            <ul>
+              <li>进「个股分析」输入代码，先点<b>「⚡ 60–120 日量化体检 &amp; 同业对比」</b>，3 秒看清 5 年 PE 分位、90 日一致预期、未来 120 日解禁与同赛道横向性价比。</li>
+              <li>确认无硬伤再跑完整深度报告，并定期在「60D/120D 事后验真看板」回看历史报告真实超额表现。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=20261220h"></script>
+  <script src="/app.js?v=20261221a"></script>
 </body>
 </html>

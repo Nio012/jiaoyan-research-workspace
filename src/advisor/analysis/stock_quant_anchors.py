@@ -197,12 +197,17 @@ def fetch_stock_unlock_schedule(stock_code: str, *, timeout: float = 8.0) -> lis
         fdate = str(r.get("FREE_DATE") or "")[:10]
         if len(fdate) != 10:
             continue
+        raw_total = _to_float(r.get("TOTAL_RATIO"))
+        raw_free = _to_float(r.get("FREE_RATIO"))
+        # 东财 RPT_LIFT_STAGE 的 TOTAL_RATIO / FREE_RATIO 以小数存储（如 0.3378 = 33.78%）
+        total_pct = round(raw_total * 100.0, 2) if raw_total is not None and 0 < raw_total <= 1.0 else (round(raw_total, 2) if raw_total is not None else None)
+        free_pct = round(raw_free * 100.0, 2) if raw_free is not None and 0 < raw_free <= 1.0 else (round(raw_free, 2) if raw_free is not None else None)
         out.append({
             "free_date": fdate,
             "free_shares_wan": _to_float(r.get("CURRENT_FREE_SHARES")) or _to_float(r.get("FREE_SHARES")),
             "lift_market_cap_wan": _to_float(r.get("LIFT_MARKET_CAP")),
-            "total_ratio_pct": _to_float(r.get("TOTAL_RATIO")),
-            "free_ratio_pct": _to_float(r.get("FREE_RATIO")),
+            "total_ratio_pct": total_pct,
+            "free_ratio_pct": free_pct,
             "share_type": str(r.get("FREE_SHARES_TYPE") or "").strip(),
             "holder_count": r.get("BATCH_HOLDER_NUM"),
         })
@@ -544,15 +549,17 @@ def compute_chip_and_supply_check(
     ]
     upcoming_unlocks.sort(key=lambda x: x["free_date"])
     total_unlock_ratio = round(sum(float(u.get("total_ratio_pct") or 0.0) for u in upcoming_unlocks), 2)
+    total_unlock_free_ratio = round(sum(float(u.get("free_ratio_pct") or 0.0) for u in upcoming_unlocks), 2)
     total_unlock_cap_yi = round(sum(float(u.get("lift_market_cap_wan") or 0.0) for u in upcoming_unlocks) / 1e4, 2)
     if upcoming_unlocks:
-        if total_unlock_ratio >= 5.0 or total_unlock_cap_yi >= 10.0:
+        free_note = f" / 占流通盘 {total_unlock_free_ratio:.2f}%" if total_unlock_free_ratio > 0 else ""
+        if total_unlock_ratio >= 5.0 or total_unlock_free_ratio >= 10.0 or total_unlock_cap_yi >= 10.0:
             alerts.append(
-                f"【高供给风险】未来 120 交易日内存在 {len(upcoming_unlocks)} 笔限售股解禁（合计占总股本 {total_unlock_ratio:.2f}% / 约 ¥{total_unlock_cap_yi:.2f} 亿），建仓须避开解禁冲击窗口"
+                f"【高供给风险】未来 120 交易日内存在 {len(upcoming_unlocks)} 笔限售股解禁（占总股本 {total_unlock_ratio:.2f}%{free_note} / 约 ¥{total_unlock_cap_yi:.2f} 亿），建仓须避开解禁冲击窗口"
             )
         else:
             alerts.append(
-                f"未来 120 交易日内有 {len(upcoming_unlocks)} 笔小额限售解禁（合计占总股本 {total_unlock_ratio:.2f}% / 约 ¥{total_unlock_cap_yi:.2f} 亿）"
+                f"未来 120 交易日内有 {len(upcoming_unlocks)} 笔小额限售解禁（占总股本 {total_unlock_ratio:.2f}%{free_note} / 约 ¥{total_unlock_cap_yi:.2f} 亿）"
             )
 
     # 2. 近 4 期股东户数变化（筹码集中度）
@@ -567,11 +574,14 @@ def compute_chip_and_supply_check(
     holder_trend = "数据缺失"
     if latest_holder and latest_holder.get("change_pct") is not None:
         c1 = float(latest_holder["change_pct"])
-        if c1 <= -5.0 or (holder_3p_chg is not None and holder_3p_chg <= -10.0):
+        if c1 <= -5.0 or (holder_3p_chg is not None and holder_3p_chg <= -10.0 and c1 <= 0):
             holder_trend = f"筹码趋于集中（最新一期 {c1:+.2f}%）"
-        elif c1 >= 10.0 or (holder_3p_chg is not None and holder_3p_chg >= 20.0):
+        elif c1 >= 10.0:
             holder_trend = f"筹码明显分散（最新一期 {c1:+.2f}%，散户接盘警惕）"
             alerts.append(f"股东户数大幅上升（最新一期 {c1:+.2f}%），存在高位派发风险")
+        elif holder_3p_chg is not None and holder_3p_chg >= 20.0:
+            holder_trend = f"中周期筹码偏分散（近3期累计 {holder_3p_chg:+.1f}%，最新一期 {c1:+.2f}%）"
+            alerts.append(f"近 3 期股东户数累计上升 {holder_3p_chg:+.1f}%，须关注高位浮筹消化")
         else:
             holder_trend = f"筹码结构平稳（最新一期 {c1:+.2f}%）"
 
@@ -610,6 +620,7 @@ def compute_chip_and_supply_check(
         "risk_alerts": alerts,
         "upcoming_unlocks_120d": upcoming_unlocks,
         "upcoming_unlock_total_ratio_pct": total_unlock_ratio,
+        "upcoming_unlock_free_ratio_pct": total_unlock_free_ratio,
         "upcoming_unlock_market_cap_yi": total_unlock_cap_yi,
         "holder_counts": h_sorted[:4],
         "holder_3p_change_pct": holder_3p_chg,

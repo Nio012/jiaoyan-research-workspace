@@ -1723,6 +1723,100 @@ body.etf-mode .workspace {
   line-height: 1.75;
 }
 
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.guide-step {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  background: #f8fafc;
+}
+
+.guide-step h3 {
+  margin: 6px 0 6px;
+  font-size: 14px;
+  color: var(--title);
+}
+
+.guide-step ul {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.quant-card {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid #dbeafe;
+  border-radius: 10px;
+  background: #f8fbff;
+}
+
+.quant-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+
+.quant-kpi {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.quant-kpi small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.quant-kpi b {
+  display: block;
+  font-size: 14px;
+  margin: 2px 0;
+  color: var(--title);
+}
+
+.quant-pill {
+  display: inline-block;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+  margin: 1px 3px 1px 0;
+}
+
+.quant-pill.ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.quant-pill.warn { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.quant-pill.danger { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+.quant-pill.muted { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+
+.stock-tracking-box {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fcfdff;
+}
+
+.stock-tracking-box > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--title);
+}
+
 .ov-two-col {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);

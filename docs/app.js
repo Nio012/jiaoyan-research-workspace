@@ -964,6 +964,30 @@ function renderOverviewPortfolio(portfolio) {
     return `<span class="role-pill ${cls}">${esc(role)}：${Number(w).toFixed(0)}%</span>`;
   }).join("") || '<span class="muted">暂无角色分布</span>';
 
+  const quantMap = state.watchlistQuant || {};
+  const renderWlQuantCell = (code) => {
+    const q = quantMap[code];
+    if (!q) return '<span class="muted">点击右上「⚡ 一键量化排雷」</span>';
+    if (!q.available) return '<span class="quant-pill muted">非A股/暂不支持</span>';
+    const pills = [];
+    if (q.pe_ttm != null) {
+      const p5 = q.pe_5y_pct != null ? q.pe_5y_pct : q.pe_3y_pct;
+      const cls = p5 != null ? (p5 <= 35 ? "ok" : p5 >= 75 ? "danger" : "muted") : "muted";
+      pills.push(`<span class="quant-pill ${cls}">PE ${Number(q.pe_ttm).toFixed(1)}x${p5 != null ? ` (${Number(p5).toFixed(0)}%分位)` : ""}</span>`);
+    }
+    if (q.eps_revision_pct != null) {
+      const cls = q.eps_revision_pct >= 2 ? "ok" : q.eps_revision_pct <= -2 ? "danger" : "muted";
+      pills.push(`<span class="quant-pill ${cls}">预期 ${fmtSigned(q.eps_revision_pct, 1, "%")}</span>`);
+    }
+    if (q.upcoming_unlocks_count > 0) {
+      const fr = q.upcoming_unlock_free_ratio_pct ? `流通${Number(q.upcoming_unlock_free_ratio_pct).toFixed(1)}%` : "";
+      pills.push(`<span class="quant-pill danger">⚠ 120D解禁 ${fr} ¥${Number(q.upcoming_unlock_market_cap_yi || 0).toFixed(0)}亿</span>`);
+    } else {
+      pills.push('<span class="quant-pill ok">120D无解禁</span>');
+    }
+    return `<div>${pills.join("")}</div><small class="muted">${esc(q.holder_trend || "")}</small>`;
+  };
+
   $("#ov-wl-tbody").innerHTML = items.length
     ? items.map((item) => {
         const repBtn = item.latest_report_id
@@ -974,12 +998,13 @@ function renderOverviewPortfolio(portfolio) {
           <td><span class="tag">${esc(item.portfolio_role)}</span></td>
           <td><b>${Number(item.target_weight_pct || 0).toFixed(0)}%</b></td>
           <td>${esc(item.factor_tag || "--")}</td>
+          <td>${renderWlQuantCell(item.stock_code)}</td>
           <td><div>${esc(item.core_thesis || "--")}</div><small class="muted">${esc(item.valuation_zone || "")}</small></td>
           <td><span class="c-up">${esc(item.invalidation_line || "--")}</span></td>
           <td>${repBtn}<button class="link-btn danger" data-del-wl="${esc(item.id)}">移除</button></td>
         </tr>`;
       }).join("")
-    : '<tr><td colspan="7" class="muted">暂无观察池标的，点击右上角「＋ 添加/更新标的」建立组合体检台账。</td></tr>';
+    : '<tr><td colspan="8" class="muted">暂无观察池标的，点击右上角「＋ 添加/更新标的」建立组合体检台账。</td></tr>';
 
   $$("#ov-wl-tbody [data-open-stock]").forEach((btn) => {
     btn.onclick = async () => {
@@ -998,6 +1023,143 @@ function renderOverviewPortfolio(portfolio) {
       }
     };
   });
+}
+
+async function runWatchlistQuantCheck() {
+  const btn = $("#ov-wl-quant-check");
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = "排雷体检中…";
+  try {
+    const res = await api("/api/watchlist/quant-check", { method: "POST", body: JSON.stringify({}) });
+    state.watchlistQuant = res.results || {};
+    if (state.overview) {
+      renderOverviewWatchlist(state.overview.portfolio || {}, state.overview.watchlist || []);
+    }
+    toast(`已完成 ${res.count || 0} 只标的 60–120 日量化排雷`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 一键量化排雷";
+  }
+}
+
+async function runStockQuickQuantCheck() {
+  const code = ($("#stock-code")?.value || "").trim();
+  if (!code) return toast("请先在左侧输入 A 股代码（如 300308 / 688825）", true);
+  const btn = $("#stock-quick-check");
+  const card = $("#stock-quant-card");
+  if (!btn || !card) return;
+  btn.disabled = true;
+  btn.textContent = "正在并发体检估值分位/解禁/同业…";
+  card.hidden = false;
+  card.innerHTML = '<div class="muted">正在拉取 5 年无未来函数日频估值、90 日一致预期、未来 120 日限售解禁与同赛道可比公司…</div>';
+  try {
+    const [qa, pc] = await Promise.all([
+      api(`/api/stocks/quant-anchors?code=${encodeURIComponent(code)}`),
+      api(`/api/stocks/peer-comp?code=${encodeURIComponent(code)}`),
+    ]);
+    const vp = qa.valuation_percentiles || {};
+    const ph = vp.price_horizon || {};
+    const er = qa.eps_revision_90d || {};
+    const ch = qa.chip_and_supply_120d || {};
+    const m60 = ch.margin_60d || {};
+    const p5 = (vp.pe_ttm_5y || {}).percentile;
+    const p3 = (vp.pe_ttm_3y || {}).percentile;
+    const alerts = ch.risk_alerts || [];
+    const unlockCount = (ch.upcoming_unlocks_120d || []).length;
+    const unlockCls = unlockCount > 0 ? "danger" : "ok";
+    const unlockTxt = unlockCount > 0
+      ? `⚠ ${unlockCount} 笔 · 流通${Number(ch.upcoming_unlock_free_ratio_pct || 0).toFixed(1)}% / ¥${Number(ch.upcoming_unlock_market_cap_yi || 0).toFixed(1)}亿`
+      : "未来 120 交易日无解禁";
+    const peers = pc.peers || [];
+    const peerTable = peers.length
+      ? `<div class="ov-subhead" style="margin-top:8px;">同赛道可比矩阵（${esc(pc.industry_name || "--")} · 同业中位 PE ${pc.peer_median?.pe_ttm ?? "--"}x · 标的相对中位 ${fmtSigned(pc.target_relative?.pe_vs_peer_median_pct, 1, "%")}）</div>
+         <div class="table-wrap"><table class="ov-table compact">
+           <thead><tr><th>公司</th><th>现价</th><th>PE-TTM</th><th>60D涨跌</th><th>营收同比</th><th>净利同比</th><th>毛利率</th><th>ROE</th><th>净现比</th></tr></thead>
+           <tbody>${peers.map((p) => `<tr${p.is_target ? ' style="background:#eff6ff;font-weight:600;"' : ""}>
+             <td>${esc(p.name)} <small class="muted">${esc(p.code)}</small></td>
+             <td>${p.close != null ? Number(p.close).toFixed(2) : "--"}</td>
+             <td>${p.pe_ttm != null ? Number(p.pe_ttm).toFixed(1) + "x" : "--"}</td>
+             <td>${fmtSigned(p.return_60d, 1, "%")}</td>
+             <td>${fmtSigned(p.revenue_yoy_pct, 1, "%")}</td>
+             <td>${fmtSigned(p.profit_yoy_pct, 1, "%")}</td>
+             <td>${p.gross_margin_pct != null ? Number(p.gross_margin_pct).toFixed(1) + "%" : "--"}</td>
+             <td>${p.roe_pct != null ? Number(p.roe_pct).toFixed(1) + "%" : "--"}</td>
+             <td>${p.ocf_to_profit != null ? Number(p.ocf_to_profit).toFixed(2) + "x" : "--"}</td>
+           </tr>`).join("")}</tbody>
+         </table></div>`
+      : "";
+    card.innerHTML = `
+      <div class="panel-head" style="margin-bottom:4px;">
+        <div><span class="eyebrow">60-120D QUANT ANCHORS · ${esc(qa.stock_code || code)}</span><h3 style="margin:2px 0;font-size:15px;">即时量化体检（截至 ${esc(qa.as_of_date || "--")} · 现价 ¥${vp.latest_close ?? "--"}）</h3></div>
+        <button class="button secondary mini" id="stock-quant-close">收起</button>
+      </div>
+      <div class="quant-kpi-grid">
+        <div class="quant-kpi">
+          <small>无未来函数 PE-TTM（3Y / 5Y 分位）</small>
+          <b>${vp.current_pe_ttm != null ? Number(vp.current_pe_ttm).toFixed(2) + "x" : "--"}</b>
+          <small>${p3 != null ? `3Y ${p3}%` : "--"} · ${p5 != null ? `5Y ${p5}%` : "--"} · PB ${vp.current_pb ?? "--"}</small>
+        </div>
+        <div class="quant-kpi">
+          <small>90 日卖方一致预期修正</small>
+          <b>${esc(er.revision_label || "覆盖不足")}</b>
+          <small>今年 EPS ${er.this_year_eps_recent_90d ?? "--"} · 明年 ${er.next_year_eps_recent_90d ?? "--"}（${er.recent_90d_orgs || 0}家）</small>
+        </div>
+        <div class="quant-kpi">
+          <small>未来 120 日限售股解禁排雷</small>
+          <b><span class="quant-pill ${unlockCls}">${esc(unlockTxt)}</span></b>
+          <small>60D涨跌 ${fmtSigned(ph.return_60d, 1, "%")} · 距120D高点 ${fmtSigned(ph.drawdown_from_120d_high_pct, 1, "%")}</small>
+        </div>
+        <div class="quant-kpi">
+          <small>筹码与 60 日融资余额</small>
+          <b>${esc(ch.risk_level || "--")}</b>
+          <small>${esc(ch.holder_trend || "--")}${m60.available ? ` · 融资60D ${fmtSigned(m60.change_60d_pct, 1, "%")}(${m60.percentile_60d}%分位)` : ""}</small>
+        </div>
+      </div>
+      ${alerts.length ? `<div class="ov-scope-notice" style="background:#fef2f2;border-color:#fecaca;color:#991b1b;"><b>排雷预警：</b>${alerts.map((a) => esc(a)).join("；")}</div>` : ""}
+      ${peerTable}
+    `;
+    if ($("#stock-quant-close")) $("#stock-quant-close").onclick = () => { card.hidden = true; };
+  } catch (err) {
+    card.innerHTML = `<div class="muted">体检失败：${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 60–120 日量化体检 & 同业对比（秒出）";
+  }
+}
+
+async function refreshStockReportTracking(e) {
+  if (e) e.stopPropagation();
+  const btn = $("#stock-tracking-refresh");
+  const tbody = $("#stock-tracking-tbody");
+  if (!btn || !tbody) return;
+  btn.disabled = true;
+  btn.textContent = "验真计算中…";
+  try {
+    const res = await api("/api/reports/tracking/refresh", { method: "POST", body: JSON.stringify({}) });
+    const items = res.items || [];
+    tbody.innerHTML = items.length
+      ? items.map((it) => `<tr>
+          <td><b>${esc(it.subject_name)}</b> <small class="muted">${esc(it.subject_code)}</small></td>
+          <td>${esc(it.baseline_date || "--")}</td>
+          <td>${it.baseline_price != null ? Number(it.baseline_price).toFixed(2) : "--"}</td>
+          <td>${fmtSigned(it.ret_20d, 1, "%")}</td>
+          <td>${fmtSigned(it.ret_60d, 1, "%")}${it.excess_60d != null ? ` <small class="muted">(超额${fmtSigned(it.excess_60d, 1, "%")})</small>` : ""}</td>
+          <td>${fmtSigned(it.ret_120d, 1, "%")}${it.excess_120d != null ? ` <small class="muted">(超额${fmtSigned(it.excess_120d, 1, "%")})</small>` : ""}</td>
+          <td>${fmtSigned(it.max_drawdown_120d, 1, "%")}</td>
+          <td><span class="tag">${esc(it.status || "--")}</span></td>
+        </tr>`).join("")
+      : '<tr><td colspan="8" class="muted">暂无可追踪的历史个股报告</td></tr>';
+    if ($("#stock-tracking-panel")) $("#stock-tracking-panel").open = true;
+    toast(`已更新 ${res.updated || 0} 份历史报告 60D/120D 事后验真`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "刷新验真";
+  }
 }
 
 async function synthesizeOverview() {
@@ -2111,6 +2273,27 @@ function bindEvents() {
     }
   };
   $("#ov-toggle-wl-form").onclick = () => { $("#ov-wl-form").hidden = !$("#ov-wl-form").hidden; };
+  if ($("#ov-wl-quant-check")) $("#ov-wl-quant-check").onclick = runWatchlistQuantCheck;
+  if ($("#stock-quick-check")) $("#stock-quick-check").onclick = runStockQuickQuantCheck;
+  if ($("#stock-tracking-refresh")) $("#stock-tracking-refresh").onclick = refreshStockReportTracking;
+  const openGuide = () => {
+    if ($("#usage-guide-modal")) {
+      $("#usage-guide-modal").hidden = false;
+      document.body.style.overflow = "hidden";
+    }
+  };
+  const closeGuide = () => {
+    if ($("#usage-guide-modal")) {
+      $("#usage-guide-modal").hidden = true;
+      document.body.style.overflow = "";
+    }
+  };
+  if ($("#open-usage-guide")) $("#open-usage-guide").onclick = openGuide;
+  if ($("#usage-guide-close")) $("#usage-guide-close").onclick = closeGuide;
+  if ($("#usage-guide-backdrop")) $("#usage-guide-backdrop").onclick = closeGuide;
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("#usage-guide-modal") && !$("#usage-guide-modal").hidden) closeGuide();
+  });
   $("#ov-wl-form").onsubmit = async (event) => {
     event.preventDefault();
     try {

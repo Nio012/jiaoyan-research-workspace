@@ -71,3 +71,38 @@ def test_chip_and_supply_120d_flags_unlock_and_margin_crowding():
     assert any("限售股解禁" in a for a in chip["risk_alerts"])
     assert any("股东户数大幅上升" in a for a in chip["risk_alerts"])
     assert any("融资余额" in a for a in chip["risk_alerts"])
+
+
+def test_unlock_decimal_ratio_normalized_and_watchlist_quant_route(tmp_path):
+    from advisor.analysis import stock_quant_anchors as sqa
+    from http_smoke_helpers import LiveAdvisorServer
+
+    # Verify decimal ratio (0.3378) -> 33.78%
+    orig_get = sqa._http_get_json
+    try:
+        sqa._http_get_json = lambda *a, **kw: {
+            "result": {
+                "data": [
+                    {
+                        "FREE_DATE": "2027-01-27 00:00:00",
+                        "CURRENT_FREE_SHARES": 152119.8,
+                        "LIFT_MARKET_CAP": 6294717.0,
+                        "TOTAL_RATIO": 0.0224,
+                        "FREE_RATIO": 0.3378,
+                        "FREE_SHARES_TYPE": "首发机构配售股份",
+                    }
+                ]
+            }
+        }
+        rows = sqa.fetch_stock_unlock_schedule("688825.SH")
+        assert rows[0]["total_ratio_pct"] == 2.24
+        assert rows[0]["free_ratio_pct"] == 33.78
+        chip = compute_chip_and_supply_check(rows, [], [], as_of_date="2026-12-20")
+        assert chip["upcoming_unlock_free_ratio_pct"] == 33.78
+        assert any("占流通盘 33.78%" in a for a in chip["risk_alerts"])
+    finally:
+        sqa._http_get_json = orig_get
+
+    with LiveAdvisorServer(tmp_path) as srv:
+        code, res = srv.post_json("/api/watchlist/quant-check", {"codes": ["688825.SH"]})
+        assert code == 200 and "688825.SH" in res["results"]

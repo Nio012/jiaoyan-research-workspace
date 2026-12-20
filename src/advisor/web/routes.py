@@ -302,6 +302,52 @@ def _delete_watchlist(ctx: RouteContext, match: re.Match[str]) -> RouteResult:
     }
 
 
+def _post_watchlist_quant_check(ctx: RouteContext) -> RouteResult:
+    from concurrent.futures import ThreadPoolExecutor
+    from advisor.analysis.stock_quant_anchors import fetch_stock_quant_anchors
+
+    items = ctx.app.db.list_watchlist()
+    codes = ctx.body.get("codes") if isinstance(ctx.body.get("codes"), list) else [it.get("stock_code") for it in items]
+    norm_codes = [normalize_stock_code(str(c or "")) for c in codes if str(c or "").strip()]
+    unique_codes = list(dict.fromkeys(c for c in norm_codes if c))[:20]
+
+    def _one(code: str) -> tuple[str, dict[str, Any]]:
+        raw = fetch_stock_quant_anchors(code, project_root=ctx.app.project_root)
+        vp = raw.get("valuation_percentiles") or {}
+        er = raw.get("eps_revision_90d") or {}
+        ch = raw.get("chip_and_supply_120d") or {}
+        ph = vp.get("price_horizon") or {}
+        return code, {
+            "available": bool(raw.get("available")),
+            "stock_code": code,
+            "as_of_date": raw.get("as_of_date") or "",
+            "close": vp.get("latest_close"),
+            "pe_ttm": vp.get("current_pe_ttm"),
+            "pe_3y_pct": (vp.get("pe_ttm_3y") or {}).get("percentile"),
+            "pe_5y_pct": (vp.get("pe_ttm_5y") or {}).get("percentile"),
+            "pb": vp.get("current_pb"),
+            "valuation_zone": vp.get("valuation_zone") or "",
+            "return_60d": ph.get("return_60d"),
+            "return_120d": ph.get("return_120d"),
+            "eps_revision_pct": er.get("next_year_revision_pct") if er.get("next_year_revision_pct") is not None else er.get("this_year_revision_pct"),
+            "eps_label": er.get("revision_label") or "",
+            "risk_level": ch.get("risk_level") or "",
+            "risk_alerts": ch.get("risk_alerts") or [],
+            "upcoming_unlocks_count": len(ch.get("upcoming_unlocks_120d") or []),
+            "upcoming_unlock_free_ratio_pct": ch.get("upcoming_unlock_free_ratio_pct") or 0,
+            "upcoming_unlock_market_cap_yi": ch.get("upcoming_unlock_market_cap_yi") or 0,
+            "holder_trend": ch.get("holder_trend") or "",
+            "margin_60d_pct": (ch.get("margin_60d") or {}).get("percentile_60d"),
+        }
+
+    results: dict[str, dict[str, Any]] = {}
+    if unique_codes:
+        with ThreadPoolExecutor(max_workers=min(5, len(unique_codes))) as pool:
+            for code, summary in pool.map(_one, unique_codes):
+                results[code] = summary
+    return 200, {"count": len(results), "results": results}
+
+
 # ---------------------------------------------------------------------------
 # 3. 报告、研究运行与后台数据任务
 # ---------------------------------------------------------------------------
@@ -711,6 +757,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/briefings": _post_briefings,
         "/api/catalysts": _post_catalysts,
         "/api/watchlist": _post_watchlist,
+        "/api/watchlist/quant-check": _post_watchlist_quant_check,
         "/api/industry/reports/generate": _post_industry_reports_generate,
         "/api/attribution/trades": _post_attribution_trades,
         "/api/attribution/reviews/generate": _post_attribution_reviews_generate,
