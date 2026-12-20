@@ -2,7 +2,6 @@ from datetime import date
 
 from advisor.connectors.mock_connector import mock_fundamentals, mock_ohlcv
 from advisor.connectors.eastmoney_connector import EastmoneyConnector
-from advisor.connectors.tonghuashun_connector import TonghuashunConnector
 from advisor.data.validators import validate_ohlcv
 
 
@@ -15,10 +14,9 @@ def test_mock_is_deterministic_and_valid():
 
 
 def test_optional_api_connectors_do_not_guess_credentials(monkeypatch):
-    for key in ("EASTMONEY_API_KEY", "EASTMONEY_API_BASE_URL", "THS_API_KEY", "THS_API_BASE_URL"):
+    for key in ("EASTMONEY_API_KEY", "EASTMONEY_API_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
     assert not EastmoneyConnector().configured
-    assert not TonghuashunConnector().configured
 
 
 def test_eastmoney_tool_payload_does_not_contain_credentials(monkeypatch):

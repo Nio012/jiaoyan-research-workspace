@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-a-share-ext = ["mootdx>=0.11", "tushare>=1.4"]
+a-share-ext = ["mootdx>=0.11"]
 
 [project.scripts]
 a-share-advisor = "advisor.cli:main"

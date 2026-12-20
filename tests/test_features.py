@@ -5,7 +5,6 @@ from advisor.features.momentum import add_momentum
 from advisor.features.technical_rating import technical_rating
 from advisor.features.trend import add_trend
 from advisor.features.volatility import atr
-from advisor.analysis.geopolitical_analysis import extract_geopolitical_events
 
 
 def test_required_features_are_computed():
@@ -21,11 +20,3 @@ def test_technical_rating_is_structured():
     rating = technical_rating(frame, frame, frame)
     assert rating["rating"] in {"强趋势", "趋势偏强", "中性偏强", "中性偏弱", "趋势破坏"}
     assert isinstance(rating["risk_flags"], list)
-
-
-def test_geopolitical_event_requires_verification():
-    payload = {"data": [{"title": "美国与伊朗在瑞士启动谈判", "content": "", "date": "2026-06-21", "source": "市值风云", "informationType": "INV_NEWS", "jumpUrl": "https://example.com"}]}
-    events = extract_geopolitical_events(payload)
-    assert events[0]["id"] == "us_iran_swiss_talks"
-    assert events[0]["confidence"] == "中低"
-    assert "待官方" in events[0]["verification"]
