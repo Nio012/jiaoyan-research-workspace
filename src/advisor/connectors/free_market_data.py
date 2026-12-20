@@ -13,6 +13,7 @@ paid/credit-limited Eastmoney Miaoxiang endpoints return status=-1 or quota erro
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -510,8 +511,14 @@ def fetch_free_a_share_indexes(*, now: datetime | str | None = None) -> dict[str
     }
 
 
-def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str | None = None) -> dict[str, Any]:
-    """Build full 55-industry rotation ranking using the unified score_observation formula."""
+def fetch_free_55_industry_rotation(
+    project_root: Path,
+    *,
+    now: datetime | str | None = None,
+    db: Any = None,
+    enrich_horizon: bool = True,
+) -> dict[str, Any]:
+    """Build full 55-industry rotation ranking with 60–120D multi-horizon scoring (fallback to unified v2)."""
     current = shanghai_now(now)
     mapping_path = Path(project_root) / "config" / "eastmoney_industry_mapping.yaml"
     mapping = load_mapping(mapping_path) if mapping_path.exists() else {}
@@ -608,17 +615,42 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
     for rank, row in enumerate(rows, 1):
         row["rank"] = rank
 
+    formula_version = "rotation_v2_unified"
+    source_label = "东方财富免费行业板块实时接口（零积分 · 统一公式 rotation_v2_unified）"
+    horizon_meta: dict[str, Any] = {}
+    if enrich_horizon and rows and os.environ.get("ADVISOR_DATA_MODE", "").lower() != "mock":
+        try:
+            from advisor.analysis.horizon_industry_flow import enrich_industry_rows_multi_horizon
+
+            enriched_rows, horizon_meta = enrich_industry_rows_multi_horizon(
+                rows,
+                project_root=project_root,
+                db=db,
+                fetch_remote_history=True,
+                expected_latest_date=as_of_date,
+            )
+            if enriched_rows and horizon_meta.get("horizon_covered_count", 0) > 0:
+                rows = enriched_rows
+                formula_version = str(horizon_meta.get("formula_version") or "v3_horizon_60_120d")
+                source_label = (
+                    f"东方财富行业120日历史资金流 + 行业ETF 60/120日申赎"
+                    f"（周期匹配公式 {formula_version} · 覆盖 {horizon_meta['horizon_covered_count']}/{len(rows)} 行业）"
+                )
+        except Exception:
+            pass
+
     return {
         "date": current.date().isoformat(),
         "data_as_of": as_of_date,
-        "formula_version": "rotation_v2_unified",
+        "formula_version": formula_version,
         "benchmark_return": round(benchmark_return, 4),
         "coverage": round(len(rows) / max(1, len(target_pairs)), 4),
         "ranking": rows,
         "missing": missing,
         "requested": len(target_pairs),
         "generated_at": current.isoformat(timespec="seconds"),
-        "source": "东方财富免费行业板块实时接口（零积分 · 统一公式 rotation_v2_unified）",
+        "source": source_label,
+        "horizon_meta": horizon_meta,
         "fresh_batch_count": 11 if rows else 0,
         "total_batches": 11,
     }

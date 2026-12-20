@@ -387,6 +387,7 @@ class AdvisorWebApp:
                                 self.project_root,
                                 self.secrets,
                                 refresh_mode=mode,
+                                db=self.db,
                             )
                             if batch_summary.get("errors"):
                                 warnings.extend(batch_summary["errors"])

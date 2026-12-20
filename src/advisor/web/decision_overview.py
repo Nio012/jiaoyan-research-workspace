@@ -253,27 +253,35 @@ def load_overview_market_rotation(project_root: Path) -> dict[str, Any]:
     geo = _latest_processed_json(project_root, "geopolitical_events_*.json")
 
     ranking = ind.get("ranking") or []
-    top_ind = [
-        {
+    def _pack_ind_row(r: dict[str, Any]) -> dict[str, Any]:
+        return {
             "rank": r.get("rank"),
             "industry": r.get("industry"),
+            "board_code": r.get("board_code") or "",
             "total_score": r.get("total_score"),
-            "conclusion": r.get("conclusion") or "",
+            "short_term_score": r.get("short_term_score"),
+            "conclusion": r.get("horizon_stance") or r.get("conclusion") or "",
             "latest_change_pct": (r.get("changes") or [None])[0] if isinstance(r.get("changes"), list) else r.get("latest_change_pct"),
             "net_inflow": (r.get("net_inflows") or [None])[0] if isinstance(r.get("net_inflows"), list) else r.get("net_inflow"),
+            "return_20d": r.get("return_20d"),
+            "return_60d": r.get("return_60d"),
+            "return_120d": r.get("return_120d"),
+            "rs_60d": r.get("rs_60d"),
+            "rs_120d": r.get("rs_120d"),
+            "main_inflow_60d_yi": r.get("main_inflow_60d_yi"),
+            "main_inflow_120d_yi": r.get("main_inflow_120d_yi"),
+            "crowding_120d_pct": r.get("crowding_120d_pct"),
+            "crowding_label": r.get("crowding_label") or "",
+            "etf_group": r.get("etf_group") or "",
+            "etf_flow_20d_yi": r.get("etf_flow_20d_yi"),
+            "etf_flow_60d_yi": r.get("etf_flow_60d_yi"),
+            "etf_flow_120d_yi": r.get("etf_flow_120d_yi"),
+            "etf_flow_60d_pct": r.get("etf_flow_60d_pct"),
+            "history_days": r.get("history_days") or 0,
         }
-        for r in ranking[:8]
-    ]
-    bottom_ind = [
-        {
-            "rank": r.get("rank"),
-            "industry": r.get("industry"),
-            "total_score": r.get("total_score"),
-            "conclusion": r.get("conclusion") or "",
-            "latest_change_pct": (r.get("changes") or [None])[0] if isinstance(r.get("changes"), list) else r.get("latest_change_pct"),
-        }
-        for r in (ranking[-5:] if len(ranking) > 8 else [])
-    ]
+
+    top_ind = [_pack_ind_row(r) for r in ranking[:10]]
+    bottom_ind = [_pack_ind_row(r) for r in (ranking[-5:] if len(ranking) > 10 else [])]
 
     overseas_items = []
     for item in (ovs.get("items") or [])[:12]:
@@ -330,6 +338,7 @@ def refresh_overview_market_batches(
     *,
     refresh_mode: str = "smart",
     now: datetime | str | None = None,
+    db: Any = None,
 ) -> dict[str, Any]:
     """Tier-aware zero-quota refresh of 55-industry rotation, overseas mapping & live geopolitical news.
 
@@ -357,7 +366,7 @@ def refresh_overview_market_batches(
         details["industry"] = {"status": "reused", "reason": ind_reason, "date": existing_ind.get("data_as_of") or existing_ind.get("date")}
     else:
         try:
-            ind_payload = fetch_free_55_industry_rotation(project_root, now=current)
+            ind_payload = fetch_free_55_industry_rotation(project_root, now=current, db=db)
             if ind_payload.get("ranking"):
                 _write_processed_atomic(proc / f"eastmoney_industry_rotation_{today_str}.json", ind_payload)
                 fetched += 11
@@ -565,6 +574,7 @@ def trigger_overview_market_batches_async(
     *,
     refresh_mode: str = "smart",
     cooldown_seconds: float = _ROTATION_COOLDOWN_SECONDS,
+    db: Any = None,
 ) -> bool:
     """Single-flight, cooldown-guarded background refresh so GET /api/overview never blocks or writes synchronously."""
     now_mono = time.monotonic()
@@ -578,7 +588,10 @@ def trigger_overview_market_batches_async(
 
     def _bg() -> None:
         try:
-            refresh_overview_market_batches(project_root, None, refresh_mode=refresh_mode)
+            try:
+                refresh_overview_market_batches(project_root, None, refresh_mode=refresh_mode, db=db)
+            except TypeError:
+                refresh_overview_market_batches(project_root, None, refresh_mode=refresh_mode)
         except Exception:
             pass
         finally:
@@ -617,10 +630,18 @@ def build_decision_overview(
         need_rotation = mode == "force_all" or not (ind_ok and existing_ind.get("ranking")) or not (ovs_ok and existing_ovs.get("items"))
         if need_rotation:
             # Non-blocking single-flight background refresh; GET itself stays strictly read-only & fast
-            rotation_refresh_triggered = trigger_overview_market_batches_async(project_root, refresh_mode=mode)
+            rotation_refresh_triggered = trigger_overview_market_batches_async(project_root, refresh_mode=mode, db=db)
 
     market_rotation = load_overview_market_rotation(project_root)
     market_rotation["refresh_in_flight"] = bool(_ROTATION_REFRESH_STATE["in_flight"] or rotation_refresh_triggered)
+
+    etf_multi_horizon: dict[str, Any] = {"available": False}
+    try:
+        from advisor.analysis.horizon_industry_flow import compute_etf_multi_horizon_flows
+
+        etf_multi_horizon = compute_etf_multi_horizon_flows(project_root=project_root)
+    except Exception:
+        etf_multi_horizon = {"available": False}
 
     stock_reports = db.list_stock_deep_dive_reports()
     industry_reports = db.list_industry_chain_reports()
@@ -634,7 +655,8 @@ def build_decision_overview(
     mcp_configs = discover()
     pipeline = db.pipeline_status(project_root) if hasattr(db, "pipeline_status") else {}
 
-    # Cross-map industry reports against ETF 20d sector flows
+    # Cross-map industry reports against ETF 20d/60d/120d sector flows
+    etf_groups_mh = (etf_multi_horizon.get("groups") or {}) if etf_multi_horizon.get("available") else {}
     sector_matrix: list[dict[str, Any]] = []
     for row in etf.get("sector_flows") or []:
         sec = row["sector"]
@@ -642,21 +664,48 @@ def build_decision_overview(
             (r for r in industry_reports if any(tok in str(r.get("chain_name") or "") for tok in sec.split("/"))),
             None,
         )
+        mh_group = next(
+            (g for gname, g in etf_groups_mh.items() if any(tok in gname for tok in sec.split("/"))),
+            None,
+        )
         f20 = row.get("flow_20d_yi")
+        f60 = ((mh_group or {}).get("flows_yi") or {}).get("60d")
+        f120 = ((mh_group or {}).get("flows_yi") or {}).get("120d")
+        f60_pct = ((mh_group or {}).get("flow_pct") or {}).get("60d")
         twr = row.get("twr_pct")
-        if isinstance(f20, (int, float)) and f20 > 5:
-            flow_signal = "资金净流入"
-        elif isinstance(f20, (int, float)) and f20 < -5:
-            flow_signal = "资金净流出"
+        anchor_flow = f60 if isinstance(f60, (int, float)) else f20
+        if isinstance(anchor_flow, (int, float)) and anchor_flow > 5:
+            flow_signal = "中周期净流入" if f60 is not None else "资金净流入"
+        elif isinstance(anchor_flow, (int, float)) and anchor_flow < -5:
+            flow_signal = "中周期净流出" if f60 is not None else "资金净流出"
         else:
             flow_signal = "资金平衡"
         sector_matrix.append({
             **row,
+            "flow_60d_yi": f60,
+            "flow_120d_yi": f120,
+            "flow_60d_pct": f60_pct,
             "flow_signal": flow_signal,
             "matched_industry_report_id": matched_report.get("id") if matched_report else None,
             "matched_industry_report_title": matched_report.get("report_title") if matched_report else "",
             "twr_pct": twr,
         })
+    if not sector_matrix and etf_groups_mh:
+        for gname, g in list(etf_groups_mh.items())[:10]:
+            flows = g.get("flows_yi") or {}
+            pcts = g.get("flow_pct") or {}
+            f60 = flows.get("60d")
+            sector_matrix.append({
+                "sector": gname,
+                "flow_20d_yi": flows.get("20d"),
+                "flow_60d_yi": f60,
+                "flow_120d_yi": flows.get("120d"),
+                "flow_60d_pct": pcts.get("60d"),
+                "flow_signal": "中周期净流入" if isinstance(f60, (int, float)) and f60 > 5 else ("中周期净流出" if isinstance(f60, (int, float)) and f60 < -5 else "资金平衡"),
+                "matched_industry_report_id": None,
+                "matched_industry_report_title": "",
+                "twr_pct": None,
+            })
 
     macro_audit = macro.get("refresh_audit") or {}
     audit_items = dict(macro_audit.get("items") or {})
@@ -676,6 +725,7 @@ def build_decision_overview(
         "headline": stance,
         "macro": macro,
         "etf": etf,
+        "etf_multi_horizon": etf_multi_horizon,
         "market_rotation": market_rotation,
         "pipeline": pipeline,
         "refresh_summary": {
@@ -776,8 +826,9 @@ def synthesize_decision_overview(
         "market_sentiment_thermometer": overview["macro"].get("market_sentiment"),
         "core_indices": overview["macro"].get("indices"),
         "etf_national_team_signal": overview["etf"].get("latest_signal"),
-        "sector_etf_20d_flows": overview["sector_matrix"],
-        "industry_55_rotation": overview["market_rotation"].get("industry"),
+        "etf_multi_horizon_60_120d": overview.get("etf_multi_horizon"),
+        "sector_etf_flows_20d_60d_120d": overview["sector_matrix"],
+        "industry_55_rotation_60_120d": overview["market_rotation"].get("industry"),
         "overseas_mapping": overview["market_rotation"].get("overseas"),
         "geopolitical_live_news": overview["market_rotation"].get("geopolitics"),
         "portfolio_health": overview["portfolio"],
@@ -799,10 +850,11 @@ def synthesize_decision_overview(
         "1. 严格使用简体中文与全角中文标点，阿拉伯数字，日期 YYYY-MM-DD；\n"
         "2. 严格区分【已核实实时数据 / 央行与政策公告 / 实时新闻 / 用户投喂研报 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
         "3. 不输出无理由的直接下单/满仓喊单指令，而是给出情景判断、仓位风险预算区间、风格倾向与明确触发/证伪条件；\n"
-        "4. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点（指出与市场硬数据一致或冲突之处）；\n"
-        "5. 必须输出 5 个清晰章节：\n"
+        "4. 【60–120 日持股周期硬约束】方向判断必须以 60D/120D 行业相对沪深 300 超额收益（rs_60d/rs_120d）、行业 ETF 60D/120D 累计净申赎（etf_flow_60d_yi/120d）与 120D 拥挤度分位（crowding_120d_pct）为核心依据；当日涨跌与单日主力资金仅作入场防追高择时参考，严禁以单日脉冲替代中周期配置结论；\n"
+        "5. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点（指出与市场硬数据一致或冲突之处）；\n"
+        "6. 必须输出 5 个清晰章节：\n"
         "   - ## 1. 一句话总控定调、盘面映射与仓位风险预算（广义宏观/央行净投放 × 海外映射 × A股情绪 × 国家队资金）\n"
-        "   - ## 2. 55 行业轮换 × 行业 ETF 资金共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
+        "   - ## 2. 55 行业 60–120 日轮换 × 行业 ETF 60/120D 资金共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
         "   - ## 3. 核心观察池逐只行动策略与硬证伪红线（Markdown 表格）\n"
         "   - ## 4. 实时政策/国际要闻、外部投喂研报与硬催化剂交叉核验\n"
         "   - ## 5. 反共识警示与观点冲突检验"

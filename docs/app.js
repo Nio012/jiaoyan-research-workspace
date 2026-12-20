@@ -525,25 +525,25 @@ function renderOverview() {
   // Merged 55-industry rotation, overseas mapping & live geopolitical news
   renderOverviewMarketRotation(ov.market_rotation || {});
 
-  // Sector resonance table
+  // Sector resonance table (20D / 60D / 120D horizon aligned)
   const sectors = ov.sector_matrix || [];
+  const flowCls = (v) => (typeof v === "number" ? (v > 0 ? "c-inflow" : v < 0 ? "c-outflow" : "") : "");
   $("#ov-sector-tbody").innerHTML = sectors.length
     ? sectors.map((row) => {
-        const fCls = row.flow_20d_yi > 0 ? "c-inflow" : row.flow_20d_yi < 0 ? "c-outflow" : "";
-        const rCls = row.twr_pct > 0 ? "c-up" : row.twr_pct < 0 ? "c-down" : "";
         const repBtn = row.matched_industry_report_id
           ? `<button class="link-btn" data-open-ind="${esc(row.matched_industry_report_id)}">查看研报</button>`
           : '<span class="muted">未覆盖</span>';
+        const f60Pct = row.flow_60d_pct != null ? `<small class="muted"> (${fmtSigned(row.flow_60d_pct, 1, "%")})</small>` : "";
         return `<tr>
           <td><b>${esc(row.sector)}</b></td>
-          <td>${row.end_aum_yi != null ? Number(row.end_aum_yi).toFixed(1) : "--"}</td>
-          <td class="${fCls}">${fmtSigned(row.flow_20d_yi, 2, " 亿")}</td>
-          <td class="${rCls}">${fmtSigned(row.twr_pct, 1, "%")}</td>
+          <td class="${flowCls(row.flow_20d_yi)}">${fmtSigned(row.flow_20d_yi, 2, " 亿")}</td>
+          <td class="${flowCls(row.flow_60d_yi)}">${fmtSigned(row.flow_60d_yi, 2, " 亿")}${f60Pct}</td>
+          <td class="${flowCls(row.flow_120d_yi)}">${fmtSigned(row.flow_120d_yi, 2, " 亿")}</td>
           <td><span class="tag">${esc(row.flow_signal)}</span></td>
           <td>${repBtn}</td>
         </tr>`;
       }).join("")
-    : '<tr><td colspan="6" class="muted">ETF 面板未在线或暂无行业资金流数据</td></tr>';
+    : '<tr><td colspan="6" class="muted">ETF 面板未在线且未检测到本地 ETF 申赎库</td></tr>';
   $$("#ov-sector-tbody [data-open-ind]").forEach((btn) => {
     btn.onclick = async () => {
       await openIndustryReport(btn.dataset.openInd);
@@ -695,15 +695,23 @@ function renderOverviewMarketRotation(rot = {}) {
         const chgNum = typeof chg === "number" ? chg : parseFloat(String(chg || "").replace("%", ""));
         const cls = Number.isFinite(chgNum) ? (chgNum > 0 ? "c-up" : chgNum < 0 ? "c-down" : "") : "";
         const chgTxt = chg == null ? "--" : (String(chg).includes("%") ? String(chg) : `${fmtSigned(chgNum, 2, "%")}`);
+        const rs60 = r.rs_60d != null ? fmtSigned(r.rs_60d, 1, "%") : (r.return_60d != null ? fmtSigned(r.return_60d, 1, "%") : "--");
+        const rs120 = r.rs_120d != null ? fmtSigned(r.rs_120d, 1, "%") : (r.return_120d != null ? fmtSigned(r.return_120d, 1, "%") : "--");
+        const rsCls = typeof r.rs_60d === "number" ? (r.rs_60d > 0 ? "c-up" : r.rs_60d < 0 ? "c-down" : "") : "";
+        const main60 = r.main_inflow_60d_yi != null ? `主${fmtSigned(r.main_inflow_60d_yi, 0, "亿")}` : "--";
+        const etf60 = r.etf_flow_60d_yi != null ? ` / ETF${fmtSigned(r.etf_flow_60d_yi, 1, "亿")}` : "";
+        const crowd = r.crowding_120d_pct != null ? `${Number(r.crowding_120d_pct).toFixed(0)}% ${r.crowding_label || ""}` : esc(r.conclusion || "--");
         return `<tr>
           <td>${esc(r.rank ?? "--")}</td>
           <td><b>${esc(r.industry || "--")}</b></td>
           <td>${r.total_score != null ? Number(r.total_score).toFixed(1) : "--"}</td>
+          <td class="${rsCls}">${esc(rs60)} / ${esc(rs120)}</td>
+          <td><small>${esc(main60)}${esc(etf60)}</small></td>
+          <td><span class="tag">${esc(crowd)}</span></td>
           <td class="${cls}">${esc(chgTxt)}</td>
-          <td><span class="tag">${esc(r.conclusion || "--")}</span></td>
         </tr>`;
       }).join("")
-    : '<tr><td colspan="5" class="muted">暂无数据，点击「智能补拉 19 批」或「一键全量推演」更新</td></tr>';
+    : '<tr><td colspan="7" class="muted">暂无数据，点击「智能补拉 19 批」或「一键全量推演」更新</td></tr>';
   if ($("#ov-rot-top-tbody")) $("#ov-rot-top-tbody").innerHTML = renderRows(ind.top || []);
   if ($("#ov-rot-bot-tbody")) $("#ov-rot-bot-tbody").innerHTML = renderRows(ind.bottom || []);
 

@@ -223,3 +223,124 @@ class OverviewMixin:
         with self.connection() as conn:
             cur = conn.execute("DELETE FROM research_briefings WHERE id=?", (briefing_id,))
         return cur.rowcount == 1
+
+    def upsert_industry_flow_daily(
+        self,
+        board_code: str,
+        board_name: str,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        if not board_code or not rows:
+            return 0
+        now = utc_now()
+        payload = [
+            (
+                str(board_code).strip(),
+                str(board_name or "").strip(),
+                str(r.get("trade_date") or "")[:10],
+                r.get("close"),
+                r.get("pct_chg"),
+                r.get("main_net_yi"),
+                r.get("super_large_net_yi"),
+                r.get("large_net_yi"),
+                r.get("main_net_pct"),
+                r.get("est_amount_yi"),
+                now,
+            )
+            for r in rows
+            if r.get("trade_date")
+        ]
+        if not payload:
+            return 0
+        with self.connection() as conn:
+            conn.executemany(
+                """INSERT INTO industry_flow_daily
+                   (board_code, board_name, trade_date, close, pct_chg, main_net_yi,
+                    super_large_net_yi, large_net_yi, main_net_pct, est_amount_yi, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(board_code, trade_date) DO UPDATE SET
+                   board_name=excluded.board_name, close=excluded.close, pct_chg=excluded.pct_chg,
+                   main_net_yi=excluded.main_net_yi, super_large_net_yi=excluded.super_large_net_yi,
+                   large_net_yi=excluded.large_net_yi, main_net_pct=excluded.main_net_pct,
+                   est_amount_yi=excluded.est_amount_yi, updated_at=excluded.updated_at""",
+                payload,
+            )
+        return len(payload)
+
+    def industry_flow_coverage(self) -> dict[str, tuple[str, int]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT board_code, MAX(trade_date) AS latest_date, COUNT(*) AS cnt FROM industry_flow_daily GROUP BY board_code"
+            ).fetchall()
+        return {str(r["board_code"]): (str(r["latest_date"] or ""), int(r["cnt"] or 0)) for r in rows}
+
+    def get_industry_flow_history(self, board_code: str, *, limit: int = 130) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT trade_date, close, pct_chg, main_net_yi, super_large_net_yi,
+                          large_net_yi, main_net_pct, est_amount_yi
+                   FROM industry_flow_daily
+                   WHERE board_code=?
+                   ORDER BY trade_date DESC LIMIT ?""",
+                (str(board_code).strip(), int(limit)),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def upsert_report_tracking(self, data: dict[str, Any]) -> dict[str, Any]:
+        tid = str(data.get("id") or uuid.uuid4().hex[:12])
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO report_tracking_outcomes
+                   (id, report_type, report_id, subject_code, subject_name, baseline_date,
+                    baseline_price, benchmark_baseline, ret_20d, ret_60d, ret_120d,
+                    excess_60d, excess_120d, max_drawdown_120d, latest_price, latest_date,
+                    status, invalidation_note, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(report_type, report_id) DO UPDATE SET
+                   subject_code=excluded.subject_code, subject_name=excluded.subject_name,
+                   baseline_date=excluded.baseline_date, baseline_price=excluded.baseline_price,
+                   benchmark_baseline=excluded.benchmark_baseline, ret_20d=excluded.ret_20d,
+                   ret_60d=excluded.ret_60d, ret_120d=excluded.ret_120d,
+                   excess_60d=excluded.excess_60d, excess_120d=excluded.excess_120d,
+                   max_drawdown_120d=excluded.max_drawdown_120d, latest_price=excluded.latest_price,
+                   latest_date=excluded.latest_date, status=excluded.status,
+                   invalidation_note=excluded.invalidation_note, updated_at=excluded.updated_at""",
+                (
+                    tid,
+                    str(data.get("report_type") or "stock"),
+                    str(data.get("report_id") or ""),
+                    str(data.get("subject_code") or ""),
+                    str(data.get("subject_name") or ""),
+                    str(data.get("baseline_date") or "")[:10],
+                    data.get("baseline_price"),
+                    data.get("benchmark_baseline"),
+                    data.get("ret_20d"),
+                    data.get("ret_60d"),
+                    data.get("ret_120d"),
+                    data.get("excess_60d"),
+                    data.get("excess_120d"),
+                    data.get("max_drawdown_120d"),
+                    data.get("latest_price"),
+                    str(data.get("latest_date") or "")[:10],
+                    str(data.get("status") or "tracking"),
+                    str(data.get("invalidation_note") or ""),
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM report_tracking_outcomes WHERE report_type=? AND report_id=?",
+                (str(data.get("report_type") or "stock"), str(data.get("report_id") or "")),
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def list_report_tracking(self, *, report_type: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM report_tracking_outcomes"
+        params: list[Any] = []
+        if report_type:
+            sql += " WHERE report_type=?"
+            params.append(report_type)
+        sql += " ORDER BY baseline_date DESC, updated_at DESC LIMIT ?"
+        params.append(int(limit))
+        with self.connection() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]

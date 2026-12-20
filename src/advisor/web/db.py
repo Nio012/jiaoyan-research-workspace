@@ -218,6 +218,45 @@ class ResearchDatabase(ReportsMixin, WorkspaceMixin, RunsAndJobsMixin, OverviewM
                     updated_at TEXT NOT NULL,
                     finished_at TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS industry_flow_daily (
+                    board_code TEXT NOT NULL,
+                    board_name TEXT NOT NULL DEFAULT '',
+                    trade_date TEXT NOT NULL,
+                    close REAL,
+                    pct_chg REAL,
+                    main_net_yi REAL,
+                    super_large_net_yi REAL,
+                    large_net_yi REAL,
+                    main_net_pct REAL,
+                    est_amount_yi REAL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (board_code, trade_date)
+                );
+                CREATE INDEX IF NOT EXISTS idx_industry_flow_date ON industry_flow_daily(trade_date DESC);
+
+                CREATE TABLE IF NOT EXISTS report_tracking_outcomes (
+                    id TEXT PRIMARY KEY,
+                    report_type TEXT NOT NULL,
+                    report_id TEXT NOT NULL,
+                    subject_code TEXT NOT NULL DEFAULT '',
+                    subject_name TEXT NOT NULL DEFAULT '',
+                    baseline_date TEXT NOT NULL,
+                    baseline_price REAL,
+                    benchmark_baseline REAL,
+                    ret_20d REAL,
+                    ret_60d REAL,
+                    ret_120d REAL,
+                    excess_60d REAL,
+                    excess_120d REAL,
+                    max_drawdown_120d REAL,
+                    latest_price REAL,
+                    latest_date TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'tracking',
+                    invalidation_note TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(report_type, report_id)
+                );
                 """
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(reports)").fetchall()}
