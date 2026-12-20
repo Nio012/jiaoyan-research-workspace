@@ -119,14 +119,15 @@ def _complete_once(
             "--output-format",
             "json",
             "--disable-slash-commands",
-            "--effort",
-            str(profile.get("effort") or "medium"),
             "--print-timeout",
             f"{int(limit)}s",
         ]
         model = str(profile.get("model") or "").strip()
         if model and model not in {"unknown", "default", "agy-default"}:
             args.extend(["--model", model])
+        effort = str(profile.get("effort") or "").strip()
+        if effort and not model.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
+            args.extend(["--effort", effort])
 
         # Always stage research context to a 0600 temp file so sensitive prompts/holdings never appear in argv (`ps`).
         input_path = root / "research_input.json"
