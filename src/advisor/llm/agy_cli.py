@@ -67,7 +67,6 @@ def complete(
             )
         )
         payload_text = json.dumps(messages, ensure_ascii=False)
-        full_prompt = preamble + payload_text
         args = [
             binary,
             "--output-format",
@@ -80,18 +79,17 @@ def complete(
         if model and model not in {"unknown", "default", "agy-default"}:
             args.extend(["--model", model])
 
-        # Guard against ARG_MAX for huge multi-report contexts by staging to a temp file.
-        if len(full_prompt.encode("utf-8")) > 140_000:
-            input_path = root / "research_input.json"
-            input_path.write_text(payload_text, encoding="utf-8")
-            args.extend(["--add-dir", folder])
-            prompt_arg = (
-                preamble
-                + f"The full structured evidence messages are stored at `{input_path}`. "
-                "Read that file and produce the final output directly."
-            )
-        else:
-            prompt_arg = full_prompt
+        # Always stage research context to a 0600 temp file so sensitive prompts/holdings never appear in argv (`ps`).
+        input_path = root / "research_input.json"
+        fd = os.open(str(input_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload_text)
+        args.extend(["--add-dir", folder])
+        prompt_arg = (
+            preamble
+            + f"The full structured evidence messages are stored at `{input_path}`. "
+            "Read that file and produce the final output directly."
+        )
         args.append(f"--print={prompt_arg}")
 
         with (root / "stdout.json").open("w+", encoding="utf-8") as stdout, (root / "stderr.txt").open("w+", encoding="utf-8") as stderr:
@@ -145,7 +143,9 @@ def complete(
                     continue
 
             if process.returncode != 0:
-                err_msg = (parsed or {}).get("error") or raw_err[:240] or f"退出码 {process.returncode}"
+                parsed_err = str((parsed or {}).get("error") or "").strip()
+                # Do not expose raw CLI stderr (may contain local paths, auth tokens, or config details).
+                err_msg = parsed_err[:200] if parsed_err else f"退出码 {process.returncode}（请检查 agy 登录与网络状态）"
                 raise AgyCLIError(f"Antigravity CLI 调用失败：{err_msg}")
             if not parsed:
                 raise AgyCLIError("Antigravity CLI 未返回有效 JSON 响应")

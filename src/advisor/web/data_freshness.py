@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -9,6 +9,26 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 NEW_YORK = ZoneInfo("America/New_York")
+
+# NYSE / Nasdaq full-day market closures (2025-2027) so holiday windows do not treat prior-day data as current.
+US_MARKET_HOLIDAYS: frozenset[date] = frozenset({
+    # 2025
+    date(2025, 1, 1), date(2025, 1, 9), date(2025, 1, 20), date(2025, 2, 17),
+    date(2025, 4, 18), date(2025, 5, 26), date(2025, 6, 19), date(2025, 7, 4),
+    date(2025, 9, 1), date(2025, 11, 27), date(2025, 12, 25),
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
+    date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7),
+    date(2026, 11, 26), date(2026, 12, 25),
+    # 2027
+    date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15), date(2027, 3, 26),
+    date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6),
+    date(2027, 11, 25), date(2027, 12, 24),
+})
+
+
+def is_us_trading_day(day: date) -> bool:
+    return day.weekday() < 5 and day not in US_MARKET_HOLIDAYS
 
 RAW_FOLDERS = {
     "indexes": "eastmoney_index_batches",
@@ -44,7 +64,7 @@ def overseas_window_start(now: datetime | str | None = None) -> datetime:
     day = current_ny.date()
     while True:
         close = datetime.combine(day, time(16, 0), tzinfo=NEW_YORK)
-        if day.weekday() < 5 and close <= current_ny:
+        if is_us_trading_day(day) and close <= current_ny:
             return close.astimezone(SHANGHAI).replace(microsecond=0)
         day -= timedelta(days=1)
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets as stdlib_secrets
 import threading
 import urllib.request
 from datetime import datetime
@@ -39,11 +41,41 @@ from advisor.web.decision_overview import build_decision_overview, extract_brief
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 STATIC_ROOT = Path(__file__).with_name("static")
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def load_project_env(project_root: Path = PROJECT_ROOT) -> None:
+    """Load `<project_root>/.env` into process environment without overriding explicit env vars."""
+    env_path = Path(project_root) / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path, override=False)
+        return
+    except Exception:
+        pass
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[7:].strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
+    except OSError:
+        return
 
 
 class AdvisorWebApp:
     def __init__(self, project_root: Path = PROJECT_ROOT, db: ResearchDatabase | None = None, secrets=None):
+        load_project_env(project_root)
         self.project_root = project_root
+        self.csrf_token = stdlib_secrets.token_hex(32)
         self.db = db or ResearchDatabase(project_root / "data_cache" / "advisor_web.sqlite3")
         self.secrets = secrets or default_secret_store(project_root)
         self.sessions = ResearchSessionService(self.db)
@@ -322,12 +354,54 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
     def _error(self, message: str, status: int = 400) -> None:
         self._json({"error": message}, status)
 
+    @staticmethod
+    def _extract_hostname(host_value: str) -> str:
+        raw = (host_value or "").strip().lower()
+        if not raw:
+            return ""
+        if raw.startswith("["):
+            end = raw.find("]")
+            return raw[1:end] if end != -1 else ""
+        return raw.split(":", 1)[0]
+
+    def _check_security(self, *, require_csrf: bool = False) -> bool:
+        # 1. Host header whitelist (blocks DNS rebinding)
+        host_header = self.headers.get("Host") or ""
+        hostname = self._extract_hostname(host_header)
+        if hostname not in ALLOWED_LOCAL_HOSTS:
+            self._error("禁止非本地 Host 访问（防 DNS 重绑定）", 403)
+            return False
+
+        # 2. Cross-site Origin / Sec-Fetch-Site check
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_host = (urlparse(origin).hostname or "").lower()
+            if origin_host not in ALLOWED_LOCAL_HOSTS:
+                self._error("拒绝跨站 Origin 请求", 403)
+                return False
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site" and urlparse(self.path).path.startswith("/api/"):
+            self._error("拒绝跨站 API 请求", 403)
+            return False
+
+        # 3. Per-process CSRF token for all state-changing HTTP methods
+        if require_csrf:
+            supplied = (self.headers.get("X-CSRF-Token") or "").strip()
+            expected = getattr(self.app, "csrf_token", "")
+            if not expected or not hmac.compare_digest(supplied, expected):
+                self._error("缺少或无效的 CSRF 校验令牌，请刷新页面后重试", 403)
+                return False
+        return True
+
     def _body(self, max_size: int = 2_000_000) -> dict[str, Any]:
         size = int(self.headers.get("Content-Length") or 0)
         if size > max_size:
             raise ValueError("请求体过大")
         if not size:
             return {}
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise PermissionError("仅接受 Content-Type: application/json 请求")
         data = json.loads(self.rfile.read(size).decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("请求体必须为 JSON 对象")
@@ -341,12 +415,22 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
         if not target.exists() or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND); return
         content = target.read_bytes()
+        cache_control = "no-cache"
+        if target.name == "index.html":
+            html = content.decode("utf-8")
+            meta_tag = f'  <meta name="csrf-token" content="{self.app.csrf_token}">\n'
+            if "</head>" in html and 'name="csrf-token"' not in html:
+                html = html.replace("</head>", meta_tag + "</head>", 1)
+            content = html.encode("utf-8")
+            cache_control = "no-store"
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.send_response(200); self.send_header("Content-Type", f"{mime}; charset=utf-8" if mime.startswith(("text/", "application/javascript")) else mime)
-        self.send_header("Content-Length", str(len(content))); self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(content))); self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(content)
 
     def do_GET(self) -> None:
+        if not self._check_security(require_csrf=False):
+            return
         parsed = urlparse(self.path); path, query = parsed.path, parse_qs(parsed.query)
         try:
             if path == "/api/health":
@@ -439,6 +523,8 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             self._error(str(exc), 500)
 
     def do_POST(self) -> None:
+        if not self._check_security(require_csrf=True):
+            return
         path = urlparse(self.path).path
         try:
             body = self._body(50_000_000 if path in {"/api/stocks/documents/upload", "/api/briefings"} else 2_000_000)
@@ -535,7 +621,7 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                     "source": str(body.get("source") or "手动/AI 校准"),
                 }
                 self.app.db.set_setting("pboc_omo_latest", json.dumps(omo_payload, ensure_ascii=False))
-                refreshed = fetch_macro_thermometer(force=True, db=self.app.db, project_root=self.app.project_root)
+                refreshed = fetch_macro_thermometer(force=True, bypass_cooldown=True, db=self.app.db, project_root=self.app.project_root)
                 return self._json({"omo": omo_payload, "macro": refreshed}, 201)
             if path == "/api/briefings":
                 warnings: list[str] = []
@@ -607,12 +693,16 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/ideas":
                 return self._json(self.app.db.save_idea(body), 201)
             return self._error("API 路径不存在", 404)
+        except PermissionError as exc:
+            self._error(str(exc), 415)
         except (ValueError, LLMError, json.JSONDecodeError) as exc:
             self._error(str(exc), 400)
         except Exception as exc:
             self._error(str(exc), 500)
 
     def do_PUT(self) -> None:
+        if not self._check_security(require_csrf=True):
+            return
         path = urlparse(self.path).path
         try:
             body = self._body()
@@ -640,10 +730,14 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             if match:
                 return self._json(self.app.db.save_idea(body, int(match.group(1))))
             return self._error("API 路径不存在", 404)
+        except PermissionError as exc:
+            self._error(str(exc), 415)
         except Exception as exc:
             self._error(str(exc), 400)
 
     def do_DELETE(self) -> None:
+        if not self._check_security(require_csrf=True):
+            return
         path = urlparse(self.path).path
         try:
             match = re.fullmatch(r"/api/reports/(\d+)", path)

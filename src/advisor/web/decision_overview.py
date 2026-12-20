@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -36,8 +38,10 @@ SECTOR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _ETF_CACHE_LOCK = threading.Lock()
+_ETF_FETCH_LOCK = threading.Lock()
 _ETF_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _ETF_TTL_SECONDS = 180.0
+_ETF_FORCE_COOLDOWN_SECONDS = 15.0
 
 
 def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: float = 2.5) -> dict[str, Any]:
@@ -58,59 +62,78 @@ def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: floa
 def fetch_etf_snapshot(etf_url: str, *, force: bool = False) -> dict[str, Any]:
     now_mono = time.monotonic()
     with _ETF_CACHE_LOCK:
-        if not force and _ETF_CACHE["data"] is not None and (now_mono - _ETF_CACHE["ts"]) < _ETF_TTL_SECONDS:
-            return _ETF_CACHE["data"]
+        cached = _ETF_CACHE["data"]
+        age = now_mono - _ETF_CACHE["ts"]
+        if cached is not None:
+            if not force and age < _ETF_TTL_SECONDS:
+                return copy.deepcopy(cached)
+            if force and age < _ETF_FORCE_COOLDOWN_SECONDS:
+                return copy.deepcopy(cached)
 
-    base = etf_url.rstrip("/")
-    result: dict[str, Any] = {
-        "online": False,
-        "url": base,
-        "latest_signal": None,
-        "thresholds": {},
-        "sector_flows": [],
-        "error": "",
-    }
-    try:
-        sig = _http_json(f"{base}/api/signals", timeout=3.0)
-        result["online"] = True
-        result["latest_signal"] = sig.get("latest")
-        result["thresholds"] = sig.get("thresholds") or {}
-    except Exception as exc:
-        result["error"] = str(exc)
-        return result
+    with _ETF_FETCH_LOCK:
+        now_mono = time.monotonic()
+        with _ETF_CACHE_LOCK:
+            cached = _ETF_CACHE["data"]
+            age = now_mono - _ETF_CACHE["ts"]
+            if cached is not None:
+                if not force and age < _ETF_TTL_SECONDS:
+                    return copy.deepcopy(cached)
+                if force and age < _ETF_FORCE_COOLDOWN_SECONDS:
+                    return copy.deepcopy(cached)
 
-    # Pull recent 20-day net flow & return for 7 representative sector ETF groups
-    sectors: list[dict[str, Any]] = []
-    for label, codes in SECTOR_GROUPS:
+        base = etf_url.rstrip("/")
+        result: dict[str, Any] = {
+            "online": False,
+            "url": base,
+            "latest_signal": None,
+            "thresholds": {},
+            "sector_flows": [],
+            "error": "",
+        }
         try:
-            ana = _http_json(
-                f"{base}/api/analyze",
-                payload={"codes": list(codes), "benchmark": "sh000300", "flow_window": 20, "fwd_window": 20},
-                timeout=3.5,
-            )
-            kpis = ana.get("kpis") or {}
-            charts = ana.get("charts") or {}
-            roll = charts.get("rolling_n_flow") or []
-            flow_20d = roll[-1] if roll else None
-            sectors.append({
-                "sector": label,
-                "codes": list(codes),
-                "end_aum_yi": kpis.get("end_aum"),
-                "flow_20d_yi": round(float(flow_20d), 2) if isinstance(flow_20d, (int, float)) else None,
-                "latest_day_flow_yi": kpis.get("latest_day_flow"),
-                "twr_pct": kpis.get("twr_pct"),
-                "behavior_gap_pp": kpis.get("behavior_gap_pp"),
-                "end_date": kpis.get("end_date"),
-            })
-        except Exception:
-            continue
+            sig = _http_json(f"{base}/api/signals", timeout=3.0)
+            result["online"] = True
+            result["latest_signal"] = sig.get("latest")
+            result["thresholds"] = sig.get("thresholds") or {}
+        except Exception as exc:
+            result["error"] = str(exc)
+            return result
 
-    sectors.sort(key=lambda item: float(item.get("flow_20d_yi") or -1e9), reverse=True)
-    result["sector_flows"] = sectors
-    with _ETF_CACHE_LOCK:
-        _ETF_CACHE["ts"] = now_mono
-        _ETF_CACHE["data"] = result
-    return result
+        # Pull recent 20-day net flow & return for 7 representative sector ETF groups in parallel
+        def _fetch_one_sector(item: tuple[str, tuple[str, ...]]) -> dict[str, Any] | None:
+            label, codes = item
+            try:
+                ana = _http_json(
+                    f"{base}/api/analyze",
+                    payload={"codes": list(codes), "benchmark": "sh000300", "flow_window": 20, "fwd_window": 20},
+                    timeout=3.5,
+                )
+                kpis = ana.get("kpis") or {}
+                charts = ana.get("charts") or {}
+                roll = charts.get("rolling_n_flow") or []
+                flow_20d = roll[-1] if roll else None
+                return {
+                    "sector": label,
+                    "codes": list(codes),
+                    "end_aum_yi": kpis.get("end_aum"),
+                    "flow_20d_yi": round(float(flow_20d), 2) if isinstance(flow_20d, (int, float)) else None,
+                    "latest_day_flow_yi": kpis.get("latest_day_flow"),
+                    "twr_pct": kpis.get("twr_pct"),
+                    "behavior_gap_pp": kpis.get("behavior_gap_pp"),
+                    "end_date": kpis.get("end_date"),
+                }
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=len(SECTOR_GROUPS)) as pool:
+            sectors = [row for row in pool.map(_fetch_one_sector, SECTOR_GROUPS) if row is not None]
+
+        sectors.sort(key=lambda item: float(item.get("flow_20d_yi") or -1e9), reverse=True)
+        result["sector_flows"] = sectors
+        with _ETF_CACHE_LOCK:
+            _ETF_CACHE["ts"] = time.monotonic()
+            _ETF_CACHE["data"] = copy.deepcopy(result)
+        return result
 
 
 def compute_portfolio_health(watchlist: list[dict[str, Any]], stock_reports: list[dict[str, Any]]) -> dict[str, Any]:

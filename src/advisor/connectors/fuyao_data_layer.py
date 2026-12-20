@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import shutil
@@ -40,8 +41,11 @@ POLICY_KEYWORDS = (
 )
 
 _CACHE_LOCK = threading.Lock()
+_FETCH_LOCK = threading.Lock()
 _MACRO_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _MACRO_TTL_SECONDS = 180.0
+_MACRO_FORCE_COOLDOWN_SECONDS = 15.0
+THERMOMETER_VERSION = "2.1"
 
 
 def _to_float(value: Any) -> float | None:
@@ -421,12 +425,40 @@ def _extract_hot_stocks(a_share_client: ResearchMCP) -> list[str]:
         return []
 
 
-def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_root: Path | None = None) -> dict[str, Any]:
+def fetch_macro_thermometer(
+    *,
+    force: bool = False,
+    bypass_cooldown: bool = False,
+    home=None,
+    db=None,
+    project_root: Path | None = None,
+) -> dict[str, Any]:
     """Fetch Dual-Thermometer payload (Broad Macro/PBOC OMO/Global + A-Share Sentiment/Leverage)."""
     now_mono = time.monotonic()
     with _CACHE_LOCK:
-        if not force and _MACRO_CACHE["data"] is not None and (now_mono - _MACRO_CACHE["ts"]) < _MACRO_TTL_SECONDS:
-            return _MACRO_CACHE["data"]
+        cached = _MACRO_CACHE["data"]
+        age = now_mono - _MACRO_CACHE["ts"]
+        if cached is not None:
+            if not force and age < _MACRO_TTL_SECONDS:
+                return copy.deepcopy(cached)
+            if force and not bypass_cooldown and age < _MACRO_FORCE_COOLDOWN_SECONDS:
+                return copy.deepcopy(cached)
+
+    with _FETCH_LOCK:
+        now_mono = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _MACRO_CACHE["data"]
+            age = now_mono - _MACRO_CACHE["ts"]
+            if cached is not None:
+                if not force and age < _MACRO_TTL_SECONDS:
+                    return copy.deepcopy(cached)
+                if force and not bypass_cooldown and age < _MACRO_FORCE_COOLDOWN_SECONDS:
+                    return copy.deepcopy(cached)
+        return _fetch_macro_thermometer_uncached(home=home, db=db, project_root=project_root)
+
+
+def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path | None = None) -> dict[str, Any]:
+    now_mono = time.monotonic()
 
     history_rows = db.list_macro_snapshots(limit=260) if db is not None and hasattr(db, "list_macro_snapshots") else []
     prev_payload = history_rows[0]["payload"] if history_rows else {}
@@ -629,6 +661,12 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
         cny_score = 55.0 + (7.10 - cny_val) * 60.0
         _add_macro_comp("美元兑人民币", f"{cny_val:.3f}", cny_score, 0.15, "Yahoo Finance", "人民币企稳升值利好北向与港股流动性")
 
+    macro_expected_names = ("央行逆回购净投放", "中国 10Y 国债收益率", "美国 10Y 美债收益率", "VIX 恐慌指数", "美元兑人民币")
+    present_macro_names = {c["name"] for c in macro_components}
+    macro_missing = [n for n in macro_expected_names if n not in present_macro_names]
+    macro_coverage = round(min(1.0, macro_weight_total), 2)
+    macro_degraded = macro_coverage < 0.50
+
     broad_macro_score = round(macro_weighted_sum / macro_weight_total, 1) if macro_weight_total > 0 else None
     if broad_macro_score is None:
         macro_regime = "数据不足"
@@ -640,6 +678,8 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
         macro_regime = "宏观偏紧 · 估值承压"
     else:
         macro_regime = "外部恐慌 / 流动性收紧警示"
+    if macro_degraded and broad_macro_score is not None:
+        macro_regime = f"{macro_regime}（覆盖度 {int(macro_coverage * 100)}% 不足，仅供参考）"
 
     # --- D. Transparent Scoring: Thermometer 2 (A-Share Market Sentiment, THS/EM style) ---
     sent_components: list[dict[str, Any]] = []
@@ -685,6 +725,12 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
     if hs300_chg is not None and not sent_components:
         _add_sent_comp("沪深300涨跌", f"{hs300_chg:+.2f}%", 50.0 + hs300_chg * 14.0, 1.0, "同花顺指数 MCP", "基础兜底指标")
 
+    sent_expected_names = ("全 A 两市成交额", "涨跌停广度比", "涨停封板率", "最高连板高度", "单日融资净买入")
+    present_sent_names = {c["name"] for c in sent_components}
+    sent_missing = [n for n in sent_expected_names if n not in present_sent_names]
+    sent_coverage = round(min(1.0, sum(c["weight"] for c in sent_components if c["name"] in sent_expected_names)), 2)
+    sent_degraded = sent_coverage < 0.50
+
     sentiment_score = round(sent_weighted_sum / sent_weight_total, 1) if sent_weight_total > 0 else None
     if sentiment_score is None:
         sent_regime = "数据不足"
@@ -704,8 +750,11 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
     else:
         sent_regime = "情绪过热警示"
         style_hint = "防范短期高位分歧与获利回吐"
+    if sent_degraded and sentiment_score is not None:
+        sent_regime = f"{sent_regime}（覆盖度 {int(sent_coverage * 100)}% 不足，仅供参考）"
 
     result = {
+        "version": THERMOMETER_VERSION,
         "fetched_at": fetched_at,
         "sources": list(dict.fromkeys(sources)),
         "status": "loaded" if (indices_rows or bonds) else "partial",
@@ -725,6 +774,9 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
         "broad_macro": {
             "score": broad_macro_score,
             "regime": macro_regime,
+            "coverage": macro_coverage,
+            "degraded": macro_degraded,
+            "missing_components": macro_missing,
             "pboc_omo": pboc_omo,
             "bonds": bonds,
             "global_anchors": global_anchors,
@@ -735,6 +787,9 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
             "score": sentiment_score,
             "regime": sent_regime,
             "style_hint": style_hint,
+            "coverage": sent_coverage,
+            "degraded": sent_degraded,
+            "missing_components": sent_missing,
             "history_days": len(history_rows),
             "margin": margin,
             "sentiment": sentiment,
@@ -751,5 +806,5 @@ def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_
 
     with _CACHE_LOCK:
         _MACRO_CACHE["ts"] = now_mono
-        _MACRO_CACHE["data"] = result
+        _MACRO_CACHE["data"] = copy.deepcopy(result)
     return result

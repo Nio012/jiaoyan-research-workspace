@@ -7,12 +7,14 @@ small, testable interface used by the local research service.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import random
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -122,12 +124,27 @@ class AStockDataConnector:
         response.raise_for_status()
         return ((response.json().get("result") or {}).get("data") or [])
 
+    def _resolve_mootdx_python(self) -> Path | None:
+        env_py = str(os.environ.get("MOOTDX_PYTHON") or "").strip()
+        if env_py:
+            cand = Path(env_py).expanduser()
+            if cand.is_file():
+                return cand
+        if importlib.util.find_spec("mootdx") is not None:
+            return Path(sys.executable)
+        codex_py = self.codex_home / "skills" / "a-stock-data" / ".venv" / "bin" / "python"
+        if codex_py.is_file():
+            return codex_py
+        return None
+
     def _run_mootdx(self, code: str) -> dict[str, Any]:
-        python = self.codex_home / "skills" / "a-stock-data" / ".venv" / "bin" / "python"
-        if not python.is_file():
-            raise RuntimeError(f"a-stock-data 隔离 Python 不存在：{python}")
+        python = self._resolve_mootdx_python()
+        if not python:
+            raise RuntimeError(
+                "通达信/mootdx 可选通道未启用（当前环境未安装 mootdx 且未配置 MOOTDX_PYTHON，其余公开行情与财报通道不受影响）"
+            )
         if not self.worker_script.is_file():
-            raise RuntimeError(f"mootdx worker 不存在：{self.worker_script}")
+            raise RuntimeError(f"mootdx worker 脚本不存在：{self.worker_script}")
         worker_home = self.cache_root / "_mootdx_home"
         worker_home.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()

@@ -17,7 +17,9 @@ class LLMError(RuntimeError):
 
 
 class RetriableLLMError(LLMError):
-    pass
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 Transport = Callable[[dict[str, Any], str, list[dict[str, str]], str, int], tuple[str, dict[str, Any]]]
@@ -48,7 +50,7 @@ def _extract_responses_text(payload: dict[str, Any]) -> str:
 
 
 class LLMClient:
-    supports_mock_fallback = True
+    supports_mock_fallback = False
 
     def __init__(
         self,
@@ -138,7 +140,7 @@ class LLMClient:
             configured_provider = "codex_cli"
         elif is_agy:
             configured_provider = "agy_cli"
-        if not is_local_cli and (force_mock or configured_provider == "mock" or not api_key):
+        if not is_local_cli and (force_mock or configured_provider == "mock"):
             text = self._mock_text(response_format)
             usage: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "mode": "mock"}
             audit_id = self._write_log(
@@ -158,9 +160,13 @@ class LLMClient:
             usage["audit_log_id"] = audit_id
             return text, usage
 
+        if not is_local_cli and not api_key:
+            raise LLMError("未配置模型 API Key，请先在「模型设置」保存密钥（系统禁止缺密钥静默降级为 MOCK）")
+
         timeout = int(profile.get("timeout") or self.timeout)
         error: Exception | None = None
-        for attempt in range(self.retries + 1):
+        max_attempts = 1 if is_local_cli else (self.retries + 1)
+        for attempt in range(max_attempts):
             try:
                 if is_codex:
                     from advisor.llm.codex_cli import complete as codex_complete
@@ -194,11 +200,28 @@ class LLMClient:
                 return str(text), usage
             except Exception as exc:
                 error = exc
-                retryable = isinstance(exc, (RetriableLLMError, urllib.error.URLError, TimeoutError, ConnectionError)) or (
-                    isinstance(exc, RuntimeError) and not isinstance(exc, LLMError)
+                retryable = (not is_local_cli) and isinstance(
+                    exc, (RetriableLLMError, urllib.error.URLError, TimeoutError, ConnectionError)
                 )
-                if attempt < self.retries and retryable:
-                    time.sleep(0.2 * (2**attempt))
+                if attempt < max_attempts - 1 and retryable:
+                    self._write_log(
+                        module_name=module_name,
+                        prompt_version=prompt_version,
+                        provider=configured_provider,
+                        model=configured_model,
+                        input_summary=input_summary,
+                        prompt_text=prompt_text,
+                        response_text="",
+                        usage={"attempt": attempt + 1},
+                        response_format=response_format,
+                        status="retry_failed",
+                        error_message=str(exc),
+                        api_key=api_key,
+                    )
+                    wait_seconds = 0.2 * (2**attempt)
+                    if isinstance(exc, RetriableLLMError) and exc.retry_after is not None:
+                        wait_seconds = min(max(0.0, float(exc.retry_after)), 30.0)
+                    time.sleep(wait_seconds)
                     continue
                 break
 
@@ -264,8 +287,16 @@ class LLMClient:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
-            error_cls = RetriableLLMError if exc.code == 429 or exc.code >= 500 else LLMError
-            raise error_cls(f"模型 API 返回 HTTP {exc.code}: {detail}") from exc
+            if exc.code == 429 or exc.code >= 500:
+                retry_after: float | None = None
+                raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                if raw_ra:
+                    try:
+                        retry_after = float(raw_ra.strip())
+                    except ValueError:
+                        retry_after = None
+                raise RetriableLLMError(f"模型 API 返回 HTTP {exc.code}: {detail}", retry_after=retry_after) from exc
+            raise LLMError(f"模型 API 返回 HTTP {exc.code}: {detail}") from exc
         except urllib.error.URLError as exc:
             raise RetriableLLMError(f"无法连接模型 API: {exc.reason}") from exc
         text = _extract_responses_text(payload) if style == "openai_responses" else _extract_chat_text(payload)

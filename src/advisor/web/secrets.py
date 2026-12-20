@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
 class KeychainSecretStore:
-    """Store LLM keys in macOS Keychain; never return them through the web API."""
+    """Store LLM keys in macOS Keychain via stdin (`security -i`); never expose secrets in argv or web API."""
 
     service = "a-share-research-advisor"
 
@@ -25,9 +27,18 @@ class KeychainSecretStore:
         return f"datasource:{source}"
 
     def _set_account(self, account: str, value: str) -> None:
-        if len(value.strip()) < 8:
+        cleaned = value.strip()
+        if len(cleaned) < 8:
             raise ValueError("API Key 长度异常")
-        subprocess.run(["security", "add-generic-password", "-U", "-s", self.service, "-a", account, "-w", value.strip()], check=True, capture_output=True, text=True)
+        if any(ch in cleaned for ch in ("\n", "\r", "\x00")):
+            raise ValueError("API Key 包含非法换行或控制字符")
+        cmd = (
+            f"add-generic-password -U -s {shlex.quote(self.service)} "
+            f"-a {shlex.quote(account)} -w {shlex.quote(cleaned)}\n"
+        )
+        result = subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
+        if result.returncode != 0 or result.stderr.strip():
+            raise RuntimeError("写入 macOS Keychain 失败")
 
     def _get_account(self, account: str) -> str | None:
         result = subprocess.run(["security", "find-generic-password", "-s", self.service, "-a", account, "-w"], capture_output=True, text=True)
@@ -112,11 +123,29 @@ class LocalFileSecretStore:
             return {}
 
     def _save(self, data: dict[str, str]) -> None:
-        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".secrets.", suffix=".tmp", dir=str(self.path.parent))
         try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _env_key(account: str) -> str:

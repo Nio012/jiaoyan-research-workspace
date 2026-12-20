@@ -69,6 +69,28 @@ class DataJobManager:
         self._threads: dict[str, threading.Thread] = {}
         self._cancel: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
+        self.recover_stale_jobs()
+
+    def recover_stale_jobs(self) -> int:
+        """Mark any leftover non-terminal jobs from a previous crashed process as aborted."""
+        if self.db is None:
+            return 0
+        recovered = 0
+        with self._lock:
+            for job in self.db.list_jobs(50):
+                if job.get("status") in {"queued", "running", "cancelling"} and job["id"] not in self._threads:
+                    self.db.update_job(
+                        job["id"],
+                        status="aborted",
+                        message="服务重启前任务未完成，已自动清理恢复",
+                        finished_at=utc_now(),
+                    )
+                    recovered += 1
+            for job_id, thread in list(self._threads.items()):
+                if not thread.is_alive():
+                    self._threads.pop(job_id, None)
+                    self._cancel.pop(job_id, None)
+        return recovered
 
     def start(self, job_type: str, force: bool = False) -> dict[str, Any]:
         if job_type not in {"indexes", "industry", "overseas", "geopolitics", "premarket"}:
@@ -77,6 +99,10 @@ class DataJobManager:
         if not api_key:
             raise ValueError("请先在模型设置页保存东方财富 API Key")
         with self._lock:
+            for job_id, thread in list(self._threads.items()):
+                if not thread.is_alive():
+                    self._threads.pop(job_id, None)
+                    self._cancel.pop(job_id, None)
             active = [job for job in self.db.list_jobs(20) if job["status"] in {"queued", "running", "cancelling"}]
             if active:
                 raise ValueError("已有数据任务在运行")

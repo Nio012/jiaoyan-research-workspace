@@ -5,9 +5,11 @@
 - **在线公开体验页（GitHub Pages 纯静态演示版）**：<https://nio012.github.io/jiaoyan-research-workspace/>
 - **配套开源 ETF 资金流看板**：<https://github.com/Nio012/jiaoyan-etf-flow>（在线版：<https://nio012.github.io/jiaoyan-etf-flow/>）
 
-> **安全与零共享流量声明（BYOK 模式）**
+> **安全、隐私与零共享流量声明（BYOK 模式）**
 > 1. **在线体验页为纯静态脱敏演示站**：所有展示数据均为打包好的公开示例快照，**不会调用作者的任何大模型 API、数据源接口或服务器流量**。
-> 2. **本地部署完全由您自主配置密钥**：克隆运行后，所有大模型 API Key 与数据源密钥均由您自行在本地「模型设置」或 `.env` 中配置；macOS 默认存入系统 Keychain，Linux/Windows 存入本机 `0600` 受限文件，绝不上传第三方。
+> 2. **本地密钥与请求安全**：克隆运行后，所有大模型 API Key 与数据源密钥均由您自行在本地「模型设置」或 `.env` 中配置；macOS 通过 `security -i` 经标准输入写入系统 Keychain（不出现在进程命令行参数中），Linux/Windows 采用 `0600` 权限原子文件存储；本地 Web 服务启用 **Host 白名单（防 DNS 重绑定）+ Origin 校验 + 进程级 CSRF Token + 严格 `application/json` 校验**。
+> 3. **本地明文存储提示**：您的研究报告、交易归因、观察池配置及大模型 `prompt_logs` 审计记录默认以明文形式保存在本机 `data_cache/advisor_web.sqlite3` 中，请妥善保管本机磁盘访问权限并按需清理 `data_cache/` 目录。
+> 4. **公开行情与可选数据源说明**：除同花顺 fuyao MCP 与东方财富 API 等 BYOK 接口外，个股深度研究模块还会按需调用腾讯、新浪、东方财富公开页面、同花顺 F10 与巨潮资讯等非官方公开接口（已内置限频），此类公开接口可能随上游站点调整而限频或失效；通达信 `mootdx` 通道为**默认可选扩展**（仅当当前环境安装 `mootdx` 或配置 `MOOTDX_PYTHON` 时启用，未安装时自动跳过且不影响核心功能）。
 
 ---
 

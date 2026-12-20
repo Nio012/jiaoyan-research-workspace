@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from advisor.web.data_freshness import latest_current_processed
+from advisor.web.data_freshness import latest_current_processed, shanghai_now, window_start
 from advisor.web.db import ResearchDatabase
 from advisor.web.information_collection import snapshot_items_by_key, snapshot_provenance_table
 from advisor.web.llm import LLMClient, LLMError, build_research_context
@@ -87,8 +87,10 @@ class ReportGenerationService:
             "_freshness_note": f"{label}当前数据窗口无可用缓存。",
         }, None
 
-    def _optional_research_cache(self) -> dict[str, Any]:
+    def _optional_research_cache(self, now: datetime | None = None) -> dict[str, Any]:
         processed = self.root / "data_cache" / "processed"
+        current_now = shanghai_now(now)
+        window_cutoff = window_start("geopolitics", current_now)
         result: dict[str, Any] = {}
         for label, patterns in {
             "macro": ("*macro*.json", "*policy*.json"),
@@ -97,13 +99,48 @@ class ReportGenerationService:
         }.items():
             candidates = [path for pattern in patterns for path in processed.glob(pattern)]
             if not candidates:
-                result[label] = {"status": "数据缺失"}
+                result[label] = {"status": "数据缺失", "_freshness_status": "missing"}
                 continue
             latest = max(candidates, key=lambda path: path.stat().st_mtime)
             try:
-                result[label] = json.loads(latest.read_text(encoding="utf-8"))
+                raw_obj = json.loads(latest.read_text(encoding="utf-8"))
+                payload = dict(raw_obj) if isinstance(raw_obj, dict) else {"data": raw_obj}
             except (OSError, json.JSONDecodeError):
-                result[label] = {"status": "数据缺失", "reason": f"{latest.name} 无法读取"}
+                result[label] = {"status": "数据缺失", "_freshness_status": "missing", "reason": f"{latest.name} 无法读取"}
+                continue
+            ts_str = (
+                payload.get("fetched_at")
+                or payload.get("generated_at")
+                or payload.get("updated_at")
+                or payload.get("as_of")
+                or payload.get("date")
+            )
+            data_dt: datetime | None = None
+            if ts_str:
+                try:
+                    data_dt = shanghai_now(str(ts_str))
+                except (TypeError, ValueError):
+                    data_dt = None
+            if data_dt is None:
+                try:
+                    data_dt = datetime.fromtimestamp(latest.stat().st_mtime, tz=SHANGHAI)
+                except OSError:
+                    data_dt = None
+            is_current = data_dt is not None and data_dt >= window_cutoff
+            data_date_str = data_dt.isoformat(timespec="seconds") if data_dt else "未知日期"
+            payload["_source_file"] = latest.name
+            payload["_data_date"] = data_date_str
+            if is_current:
+                payload["_freshness_status"] = "current"
+                payload["_freshness_label"] = "当期有效缓存"
+            else:
+                payload["_freshness_status"] = "stale"
+                payload["_freshness_label"] = "过期缓存（非当期）"
+                payload["_freshness_note"] = (
+                    f"{label} 缓存文件 {latest.name} 数据日期为 {data_date_str}，早于当期窗口 {window_cutoff.isoformat(timespec='seconds')}，"
+                    "严禁冒充当期最新事实，仅作历史背景参考。"
+                )
+            result[label] = payload
         return result
 
     @staticmethod
@@ -305,7 +342,7 @@ class ReportGenerationService:
             industry, industry_path = self._market_json(processed, "eastmoney_industry_rotation_*.json", "industry", "行业", generated)
             indexes, indexes_path = self._market_json(processed, "eastmoney_indexes_*.json", "indexes", "六大指数", generated)
             overseas, overseas_path = self._market_json(processed, "eastmoney_overseas_*.json", "overseas", "海外", generated)
-            other_cached = self._optional_research_cache()
+            other_cached = self._optional_research_cache(now=generated)
             geopolitics = other_cached.get("geopolitics") or {"status": "数据缺失"}
         coverage = float(industry.get("coverage") or 0)
         coverage_status = "完整覆盖" if coverage >= 0.90 else "部分覆盖"

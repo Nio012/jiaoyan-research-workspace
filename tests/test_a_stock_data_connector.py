@@ -298,5 +298,5 @@ def test_mootdx_worker_missing_interpreter_is_explicit_data_gap(tmp_path: Path):
         worker_script=tmp_path / "worker.py",
     )
 
-    with pytest.raises(RuntimeError, match="a-stock-data 隔离 Python 不存在"):
+    with pytest.raises(RuntimeError, match="通达信/mootdx 可选通道未启用"):
         connector._run_mootdx("300684")
