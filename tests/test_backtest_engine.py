@@ -111,3 +111,60 @@ def test_nl_parser_and_backtest_http_api_roundtrip(tmp_path: Path):
 
         code, deleted = srv.delete_json(f"/api/backtest/strategies/{sid}")
         assert code == 200 and deleted["deleted"] is True
+
+
+def test_backtest_blocks_limit_up_buy_limit_down_sell_and_suspension_with_stamp_duty():
+    # 15 days synthetic A-share stock (main board 10% limit)
+    days = 15
+    dates = [f"2026-06-{i + 1:02d}" for i in range(days)]
+    # Day 2: one-word limit-up (+10%, open==low==high==close=11.0) -> buy must be blocked!
+    # Day 4: normal buy at open=11.0, close=12.1 (+10% intraday belongs to new position!)
+    # Day 6: suspended (tradable=False) -> sell must be blocked (locked)!
+    # Day 8: one-word limit-down (-10%, open==high==low==close) -> sell must be blocked!
+    # Day 10: normal sell -> executes & incurs 5 bps A-share stamp duty
+    close = [10.0, 10.0, 11.0, 11.0, 12.1, 12.1, 12.1, 12.1, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89]
+    open_ = [10.0, 10.0, 11.0, 11.0, 11.0, 12.1, 12.1, 12.1, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89]
+    high_ = [10.0, 10.0, 11.0, 11.0, 12.1, 12.1, 12.1, 12.1, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89]
+    low_  = [10.0, 10.0, 11.0, 11.0, 11.0, 12.1, 12.1, 12.1, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89, 10.89]
+    trad  = [True] * days
+    trad[6] = False  # Day 6 suspended
+
+    panel = PanelData(
+        dates=dates,
+        assets={"600001.SH": {"code": "600001.SH", "name": "主板测试股", "category": "自定义", "sub_category": "", "asset_type": "stock"}},
+        close={"600001.SH": close},
+        open_px={"600001.SH": open_},
+        high_px={"600001.SH": high_},
+        low_px={"600001.SH": low_},
+        tradable={"600001.SH": trad},
+        benchmark_close=[4000.0] * days,
+        adjustment_method="个股后复权(HFQ)",
+    )
+
+    class ScriptedStrategy(BaseStrategy):
+        def target_weights(self, p: PanelData, idx: int):
+            # Signal day 1 -> T+1 day 2 (limit-up -> blocked!)
+            # Signal day 3 -> T+1 day 4 (normal buy at open=11.0, eats intraday -> 12.1!)
+            # Signal day 5 -> T+1 day 6 (suspended -> sell blocked!)
+            # Signal day 7 -> T+1 day 8 (limit-down -> sell blocked, forced to take -10% drop!)
+            # Signal day 9 -> T+1 day 10 (normal sell -> executes with 5 bps stamp duty!)
+            if idx in (1, 3):
+                return {"600001.SH": 1.0}, "buy"
+            if idx in (5, 7, 9):
+                return {}, "sell"
+            return ({"600001.SH": 1.0} if idx in (4, 6, 8) else {}), "hold"
+
+    StrategyRegistry.register("test_a_share_rules", ScriptedStrategy)
+    res = BacktestEngine().run(
+        panel,
+        StrategySpec(name="A股规则严测", strategy_type="test_a_share_rules", rebalance_days=1, fee_bps=0.0),
+        warmup_days=0,
+    )
+    reasons = [b["reason"] for b in res["blocked_orders"]]
+    assert any("一字涨停" in r for r in reasons)
+    assert any("停牌" in r for r in reasons)
+    assert any("一字跌停" in r for r in reasons)
+    # Bought at day 4 open (11.0), rode intraday to 12.1 (+10%), forced through day 8 limit-down to 10.89 (-10%), sold day 10 with 0.05% stamp duty:
+    # 1.0 * (12.1/11.0) * (10.89/12.1) * (1 - 0.0005) = 0.99 * 0.9995 = 0.989505 -> total_return ~ -1.05%
+    assert res["metrics"]["stamp_duty_drag_pct"] == 0.05
+    assert -1.2 <= res["metrics"]["total_return_pct"] <= -0.9

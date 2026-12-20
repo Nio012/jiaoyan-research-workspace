@@ -26,12 +26,19 @@ def _clean_code6(stock_code: str) -> tuple[str, str]:
     return code6, market
 
 
-def fetch_stock_daily_klines(stock_code: str, *, years: int = 5, timeout: float = 8.0) -> list[dict[str, Any]]:
-    """通过腾讯前复权日 K 接口分段拉取近 3–5 年日线（最多 ~1250 个交易日）。"""
+def fetch_stock_daily_klines(
+    stock_code: str,
+    *,
+    years: int = 5,
+    timeout: float = 8.0,
+    adjust: str = "qfq",
+) -> list[dict[str, Any]]:
+    """通过腾讯日 K 接口分段拉取近 3–5 年日线（支持 qfq 前复权 / hfq 后复权 / '' 不复权）。"""
     code6, market = _clean_code6(stock_code)
     if len(code6) != 6:
         return []
     sym = f"{market}{code6}"
+    adj = adjust if adjust in ("qfq", "hfq", "") else "qfq"
     today = datetime.now(SHANGHAI_TZ).date()
     start_year = today.year - max(1, years)
     # 腾讯单次最多 ~640 根日 K，按 2 年分段拼接即可稳定覆盖 5 年
@@ -44,14 +51,17 @@ def fetch_stock_daily_klines(stock_code: str, *, years: int = 5, timeout: float 
 
     by_date: dict[str, dict[str, Any]] = {}
     for seg_start, seg_end in segments:
+        param = f"{sym},day,{seg_start},{seg_end},640,{adj}" if adj else f"{sym},day,{seg_start},{seg_end},640"
         data = _http_get_json(
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-            params={"param": f"{sym},day,{seg_start},{seg_end},640,qfq"},
+            params={"param": param},
             timeout=timeout,
             bypass_proxy=True,
         )
         node = ((data.get("data") or {}).get(sym)) or {}
-        rows = node.get("qfqday") or node.get("day") or []
+        rows = node.get(f"{adj}day") if adj else None
+        if not rows:
+            rows = node.get("day") or node.get("qfqday") or node.get("hfqday") or []
         for r in rows:
             if not isinstance(r, list) or len(r) < 6:
                 continue

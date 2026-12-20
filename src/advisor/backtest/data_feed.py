@@ -19,10 +19,17 @@ class PanelData:
     assets: dict[str, dict[str, Any]]  # code -> meta {name, category, sub_category, asset_type}
     # code -> list[float | None] aligned with `dates`
     close: dict[str, list[float | None]]
+    open_px: dict[str, list[float | None]] = field(default_factory=dict)
+    high_px: dict[str, list[float | None]] = field(default_factory=dict)
+    low_px: dict[str, list[float | None]] = field(default_factory=dict)
+    volume: dict[str, list[float | None]] = field(default_factory=dict)
+    # 严禁将向前填充的停牌日当作可交易日：仅当当日真实有成交/披露行情时为 True
+    tradable: dict[str, list[bool]] = field(default_factory=dict)
     daily_flow_yi: dict[str, list[float | None]] = field(default_factory=dict)
     aum_yi: dict[str, list[float | None]] = field(default_factory=dict)
     benchmark_close: list[float | None] = field(default_factory=list)
     benchmark_name: str = "沪深300"
+    adjustment_method: str = "etf_acc_nav"
     # 全局市场级序列（如宽基/行业主题 ETF 聚合每日净申赎）
     market_series: dict[str, list[float | None]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -223,6 +230,7 @@ class BacktestDataFeed:
 
             n = len(dates)
             close_map: dict[str, list[float | None]] = {}
+            tradable_map: dict[str, list[bool]] = {}
             flow_map: dict[str, list[float | None]] = {}
             aum_map: dict[str, list[float | None]] = {}
             assets_out: dict[str, dict[str, Any]] = {}
@@ -244,6 +252,7 @@ class BacktestDataFeed:
 
                 use_acc = sum(1 for p in pts if p["acc_nav"] > 0) >= len(pts) * 0.7
                 c_arr: list[float | None] = [None] * n
+                tr_arr: list[bool] = [False] * n
                 f_arr: list[float | None] = [None] * n
                 a_arr: list[float | None] = [None] * n
 
@@ -255,6 +264,7 @@ class BacktestDataFeed:
                     px = p["acc_nav"] if (use_acc and p["acc_nav"] > 0) else p["nav"]
                     if px > 0:
                         c_arr[idx] = round(px, 5)
+                        tr_arr[idx] = True
                     aum_v = p["aum"] / 1e8 if aum_is_yuan else p["aum"]
                     if aum_v > 0:
                         a_arr[idx] = round(aum_v, 3)
@@ -270,7 +280,7 @@ class BacktestDataFeed:
                     elif meta.get("category") == "行业主题":
                         sector_daily[idx] += flow_v
 
-                # 仅向前填充缺失交易日（停牌/QDII T+1），严禁向后回填（防未来函数）
+                # 仅向前填充缺失交易日估值（停牌/QDII T+1），tr_arr 保持 False 严禁停牌假成交
                 last_px: float | None = None
                 last_aum: float | None = None
                 for i in range(n):
@@ -297,6 +307,7 @@ class BacktestDataFeed:
                         "asset_type": "etf",
                     }
                     close_map[c] = c_arr
+                    tradable_map[c] = tr_arr
                     flow_map[c] = f_arr
                     aum_map[c] = a_arr
 
@@ -304,10 +315,12 @@ class BacktestDataFeed:
                 dates=dates,
                 assets=assets_out,
                 close=close_map,
+                tradable=tradable_map,
                 daily_flow_yi=flow_map,
                 aum_yi=aum_map,
                 benchmark_close=bench_close,
                 benchmark_name="沪深300",
+                adjustment_method="ETF 累计净值(acc_nav)",
                 market_series={
                     "broad_daily_flow_yi": [round(x, 3) for x in broad_daily],
                     "sector_daily_flow_yi": [round(x, 3) for x in sector_daily],
@@ -345,7 +358,8 @@ class BacktestDataFeed:
 
         if remote_needed:
             with ThreadPoolExecutor(max_workers=min(6, len(remote_needed))) as pool:
-                futs = {pool.submit(fetch_stock_daily_klines, key, years=years): key for key, _ in remote_needed}
+                # 严格遵循 RQAlpha/Qlib 复权铁律：收益率回测强制使用后复权 HFQ（杜绝减法前复权虚增高股息收益）
+                futs = {pool.submit(fetch_stock_daily_klines, key, years=years, adjust="hfq"): key for key, _ in remote_needed}
                 for fut, key in futs.items():
                     try:
                         pts = fut.result()
@@ -380,6 +394,11 @@ class BacktestDataFeed:
         n = len(dates)
         assets_out: dict[str, dict[str, Any]] = {}
         close_map: dict[str, list[float | None]] = {}
+        open_map: dict[str, list[float | None]] = {}
+        high_map: dict[str, list[float | None]] = {}
+        low_map: dict[str, list[float | None]] = {}
+        vol_map: dict[str, list[float | None]] = {}
+        tradable_map: dict[str, list[bool]] = {}
         flow_map: dict[str, list[float | None]] = {}
         aum_map: dict[str, list[float | None]] = {}
 
@@ -387,31 +406,54 @@ class BacktestDataFeed:
             if key in etf_codes_available:
                 assets_out[key] = dict(etf_panel.assets[key])
                 close_map[key] = list(etf_panel.close[key])
+                tradable_map[key] = list(etf_panel.tradable.get(key) or [x is not None for x in close_map[key]])
                 flow_map[key] = list(etf_panel.daily_flow_yi[key])
                 aum_map[key] = list(etf_panel.aum_yi[key])
             elif key in remote_klines:
-                arr: list[float | None] = [None] * n
+                c_arr: list[float | None] = [None] * n
+                o_arr: list[float | None] = [None] * n
+                h_arr: list[float | None] = [None] * n
+                l_arr: list[float | None] = [None] * n
+                v_arr: list[float | None] = [None] * n
+                tr_arr: list[bool] = [False] * n
                 for p in remote_klines[key]:
                     idx = date_to_idx.get(p["date"])
                     if idx is not None and p.get("close"):
-                        arr[idx] = float(p["close"])
+                        c_arr[idx] = float(p["close"])
+                        o_arr[idx] = float(p["open"]) if p.get("open") else float(p["close"])
+                        h_arr[idx] = float(p["high"]) if p.get("high") else float(p["close"])
+                        l_arr[idx] = float(p["low"]) if p.get("low") else float(p["close"])
+                        vol = float(p["volume"] or 0.0)
+                        v_arr[idx] = vol
+                        tr_arr[idx] = vol > 0
                 last_px: float | None = None
                 for i in range(n):
-                    if arr[i] is not None:
-                        last_px = arr[i]
+                    if c_arr[i] is not None:
+                        last_px = c_arr[i]
                     elif last_px is not None:
-                        arr[i] = last_px
+                        c_arr[i] = last_px  # 仅冻结估值，tr_arr[i] 保持 False 严禁停牌成交
                 assets_out[key] = {"code": key, "name": key, "category": "自定义标的", "sub_category": "", "asset_type": "stock"}
-                close_map[key] = arr
+                close_map[key] = c_arr
+                open_map[key] = o_arr
+                high_map[key] = h_arr
+                low_map[key] = l_arr
+                vol_map[key] = v_arr
+                tradable_map[key] = tr_arr
 
         return PanelData(
             dates=dates,
             assets=assets_out,
             close=close_map,
+            open_px=open_map,
+            high_px=high_map,
+            low_px=low_map,
+            volume=vol_map,
+            tradable=tradable_map,
             daily_flow_yi=flow_map,
             aum_yi=aum_map,
             benchmark_close=bench_close,
             benchmark_name=etf_panel.benchmark_name,
+            adjustment_method="个股后复权(HFQ) + ETF累计净值(acc_nav)",
             market_series=market_series,
             warnings=warnings,
         )
