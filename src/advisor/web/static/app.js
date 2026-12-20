@@ -751,6 +751,107 @@ function renderOverviewMarketRotation(rot = {}) {
   }
 }
 
+function openOverviewDocInNewTab() {
+  const doc = state.activeOverviewDoc;
+  if (!doc || !doc.markdown) {
+    toast("暂无可阅读的研判内容", true);
+    return;
+  }
+  const win = window.open("", "_blank");
+  if (!win) {
+    openOverviewDocModal();
+    toast("浏览器拦截了新标签页，已自动在当前页弹窗打开");
+    return;
+  }
+  const renderedHtml = markdown(doc.markdown);
+  const rawJson = JSON.stringify(doc.markdown).replace(/</g, "\\u003c");
+  const titleText = doc.title || "椒盐研究 · 统一综合研判";
+  const metaText = doc.meta || "";
+  win.document.open();
+  win.document.write(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${esc(titleText)}</title>
+  <style>
+    :root { --bg:#f4f6fa; --card:#ffffff; --text:#1e293b; --muted:#64748b; --border:#e2e8f0; --primary:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; line-height:1.78; }
+    .topbar { position:sticky; top:0; z-index:10; background:rgba(255,255,255,.94); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:12px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px; }
+    .topbar h1 { margin:0; font-size:16px; color:#0f172a; }
+    .topbar small { color:var(--muted); font-size:12px; display:block; margin-top:2px; }
+    .tools { display:flex; gap:8px; flex-wrap:wrap; }
+    button { cursor:pointer; border:1px solid var(--border); background:#fff; color:var(--text); border-radius:7px; padding:6px 12px; font-size:12.5px; font-weight:600; }
+    button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
+    .wrap { max-width:920px; margin:24px auto 64px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:28px 36px 40px; box-shadow:0 8px 30px rgba(15,23,42,.05); }
+    .notice { margin:0 0 20px; padding:10px 14px; border-radius:8px; background:#fffbeb; border:1px solid #fde68a; color:#92400e; font-size:13px; }
+    article h1,article h2,article h3 { color:#0f172a; margin-top:24px; margin-bottom:10px; }
+    article h2 { font-size:18px; border-bottom:1px solid var(--border); padding-bottom:6px; }
+    article h3 { font-size:15.5px; }
+    article p,article li { font-size:14.5px; }
+    article blockquote { margin:12px 0; padding:10px 14px; background:#f8fafc; border-left:3px solid var(--primary); color:#334155; border-radius:0 6px 6px 0; }
+    article .table-wrap { overflow-x:auto; margin:14px 0; }
+    article table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
+    article th,article td { border:1px solid var(--border); padding:8px 10px; text-align:left; }
+    article th { background:#f8fafc; font-weight:700; color:#0f172a; }
+    article code { background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+    @media print { .topbar { display:none; } body { background:#fff; } .wrap { box-shadow:none; border:none; margin:0; max-width:100%; padding:0; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div><h1>${esc(titleText)}</h1><small>${esc(metaText)}</small></div>
+    <div class="tools">
+      <button class="primary" id="btn-copy">复制 Markdown</button>
+      <button onclick="window.print()">打印 / 存为 PDF</button>
+      <button onclick="window.close()">关闭窗口</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="notice"><b>口径提醒：</b>本每日综合研判主要反映资金面（ETF 20/60/120 日申赎、板块资金流与 120 日拥挤度）及市场动量状态，<b>不代表行业长期基本面改善或估值低估</b>；具体标的配置请结合「行业研究」与「个股研究」综合判断。</div>
+    <article>${renderedHtml}</article>
+  </main>
+  <script>
+    const RAW_MD = ${rawJson};
+    document.getElementById("btn-copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(RAW_MD); document.getElementById("btn-copy").textContent = "已复制 ✓"; }
+      catch (e) { alert("复制失败，请手动选中复制"); }
+    };
+  <\/script>
+</body>
+</html>`);
+  win.document.close();
+}
+
+function openOverviewDocModal() {
+  const doc = state.activeOverviewDoc;
+  if (!doc || !doc.markdown) return;
+  const modal = $("#ov-synth-modal");
+  if (!modal) return;
+  if ($("#ov-modal-title")) $("#ov-modal-title").textContent = doc.title || "椒盐研究 · 统一综合研判";
+  if ($("#ov-modal-meta")) $("#ov-modal-meta").textContent = doc.meta || "";
+  if ($("#ov-modal-body")) $("#ov-modal-body").innerHTML = markdown(doc.markdown);
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+}
+
+function closeOverviewDocModal() {
+  const modal = $("#ov-synth-modal");
+  if (!modal) return;
+  modal.hidden = true;
+  document.body.style.overflow = "";
+}
+
+function setOverviewPreviewDoc({ title, meta, markdownText }) {
+  state.activeOverviewDoc = { title, meta, markdown: markdownText || "" };
+  const hasDoc = Boolean(markdownText);
+  if ($("#ov-open-synth-page")) $("#ov-open-synth-page").hidden = !hasDoc;
+  if ($("#ov-open-synth-modal")) $("#ov-open-synth-modal").hidden = !hasDoc;
+  if ($("#ov-synth-fade")) $("#ov-synth-fade").hidden = !hasDoc;
+  $("#ov-synth-body").innerHTML = hasDoc ? markdown(markdownText) : "";
+}
+
 function renderOverviewSynthesis(synth) {
   if (!synth) return;
   state.activeSynthMarkdown = synth.summary_markdown || "";
@@ -761,7 +862,13 @@ function renderOverviewSynthesis(synth) {
     $("#delete-report").dataset.reportId = "";
   }
   if ($("#ov-legacy-report-history")) $("#ov-legacy-report-history").value = "";
-  $("#ov-synth-body").innerHTML = markdown(state.activeSynthMarkdown);
+  const timeStr = formatReportTime(synth.generated_at || synth.created_at || "");
+  const modelStr = synth.model_name || synth.profile_id || "";
+  setOverviewPreviewDoc({
+    title: "椒盐研究 · 统一综合研判结论",
+    meta: `生成时间：${timeStr} ｜ 模型：${modelStr || "--"}${synth.user_focus ? ` ｜ 关注点：${synth.user_focus}` : ""}`,
+    markdownText: state.activeSynthMarkdown,
+  });
 }
 
 async function openLegacyReportInOverview(id) {
@@ -777,7 +884,11 @@ async function openLegacyReportInOverview(id) {
       $("#delete-report").dataset.reportId = String(id);
     }
     const metaBanner = `> [!NOTE] 历史归档报告：${report.title || "日报"} ｜ 日期 ${report.report_date || "--"} ｜ 数据截至 ${report.data_as_of || "--"}\n\n`;
-    $("#ov-synth-body").innerHTML = markdown(metaBanner + state.activeReportMarkdown);
+    setOverviewPreviewDoc({
+      title: report.title || "历史归档盘前/日报",
+      meta: `报告日期：${report.report_date || "--"} ｜ 数据截至：${report.data_as_of || "--"}`,
+      markdownText: metaBanner + state.activeReportMarkdown,
+    });
   } catch (error) {
     toast(error.message, true);
   }
@@ -1948,6 +2059,28 @@ function bindEvents() {
     const found = (state.overview?.syntheses || []).find((s) => s.id === event.target.value);
     if (found) renderOverviewSynthesis(found);
   };
+  if ($("#ov-open-synth-page")) $("#ov-open-synth-page").onclick = openOverviewDocInNewTab;
+  if ($("#ov-open-synth-modal")) $("#ov-open-synth-modal").onclick = openOverviewDocModal;
+  if ($("#ov-synth-preview-wrap")) {
+    $("#ov-synth-preview-wrap").onclick = () => {
+      if (state.activeOverviewDoc?.markdown) openOverviewDocInNewTab();
+    };
+  }
+  if ($("#ov-modal-open-tab")) $("#ov-modal-open-tab").onclick = openOverviewDocInNewTab;
+  if ($("#ov-modal-copy")) {
+    $("#ov-modal-copy").onclick = async () => {
+      if (!state.activeOverviewDoc?.markdown) return;
+      await navigator.clipboard.writeText(state.activeOverviewDoc.markdown);
+      toast("已复制完整研判 Markdown");
+    };
+  }
+  if ($("#ov-modal-close")) $("#ov-modal-close").onclick = closeOverviewDocModal;
+  if ($("#ov-synth-modal-backdrop")) $("#ov-synth-modal-backdrop").onclick = closeOverviewDocModal;
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("#ov-synth-modal") && !$("#ov-synth-modal").hidden) {
+      closeOverviewDocModal();
+    }
+  });
   $("#ov-toggle-cat-form").onclick = () => {
     const f = $("#ov-cat-form");
     f.hidden = !f.hidden;

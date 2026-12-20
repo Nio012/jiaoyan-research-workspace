@@ -155,20 +155,52 @@
 
           <div class="panel ov-synth-card">
             <div class="panel-head">
-              <div><span class="eyebrow">UNIFIED CONCLUSION &amp; ARCHIVE</span><h2>椒盐研究 · 统一综合研判结论（含历史盘前/日报归档）</h2></div>
+              <div><span class="eyebrow">UNIFIED CONCLUSION &amp; ARCHIVE</span><h2>椒盐研究 · 统一综合研判结论（点击独立窗口阅读）</h2></div>
               <div class="ov-synth-tools">
                 <select id="ov-synth-history" class="mini-select" title="切换历史综合研判"><option value="">暂无历史研判</option></select>
                 <select id="ov-legacy-report-history" class="mini-select" title="查阅历史盘前/日报归档"><option value="">历史盘前/日报（0）</option></select>
+                <button class="button primary mini" id="ov-open-synth-page" hidden>独立页面阅读 ↗</button>
+                <button class="button secondary mini" id="ov-open-synth-modal" hidden>弹窗速览</button>
                 <button class="button secondary mini" id="ov-copy-synth" hidden>复制结论</button>
                 <button class="button secondary mini" id="copy-report" hidden>复制归档</button>
                 <button class="button danger mini" id="delete-report" hidden>删除归档</button>
               </div>
             </div>
-            <div class="markdown ov-synth-body" id="ov-synth-body">
-              <div class="empty-state">
-                <b>点击右上角「⚡ 一键全量推演」生成今日统一结论</b>
-                <span>已合并原盘前推演能力：系统将按交易时段智能复用已收盘数据、必刷最新政策与国际新闻，聚合双温度计、国家队/行业 ETF 资金流、55 行业轮换、海外映射、外部研报与观察池，一步输出可执行的情景判断与证伪红线。</span>
+            <div class="ov-scope-notice">
+              <span>口径提醒：每日综合研判主要反映<b>资金面（ETF 申赎、板块资金流与拥挤度）与动量状态</b>，不代表行业长期基本面改善或估值低估；涉及具体配置仍须结合「行业研究」与「个股研究」综合判断。</span>
+            </div>
+            <div class="ov-synth-preview-wrap" id="ov-synth-preview-wrap" title="点击打开独立阅读窗口">
+              <div class="markdown ov-synth-body ov-synth-compact" id="ov-synth-body">
+                <div class="empty-state">
+                  <b>点击右上角「⚡ 一键全量推演」生成今日统一结论</b>
+                  <span>生成后在此以紧凑摘要呈现，点击「独立页面阅读 ↗」可在全新标签页宽屏精读全文，不挤占总览数据看板。</span>
+                </div>
               </div>
+              <div class="ov-synth-fade" id="ov-synth-fade" hidden>
+                <span class="ov-synth-fade-cta">点击打开独立阅读页面查看完整研判 ↗</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="ov-reader-modal" id="ov-synth-modal" hidden>
+            <div class="ov-reader-backdrop" id="ov-synth-modal-backdrop"></div>
+            <div class="ov-reader-dialog" role="dialog" aria-modal="true" aria-label="综合研判全文阅读">
+              <div class="ov-reader-head">
+                <div>
+                  <span class="eyebrow">FULL REPORT READER</span>
+                  <h2 id="ov-modal-title">椒盐研究 · 统一综合研判</h2>
+                  <small class="muted" id="ov-modal-meta">--</small>
+                </div>
+                <div class="ov-synth-tools">
+                  <button class="button primary mini" id="ov-modal-open-tab">新标签页打开 ↗</button>
+                  <button class="button secondary mini" id="ov-modal-copy">复制全文</button>
+                  <button class="button secondary mini" id="ov-modal-close">关闭 (ESC)</button>
+                </div>
+              </div>
+              <div class="ov-scope-notice" style="margin:0 20px 10px;">
+                <span>口径提醒：本研判以资金流与市场轮换状态为主，不代表长期基本面改善；具体配置决策请结合行业研究与个股深度分析综合判断。</span>
+              </div>
+              <div class="markdown ov-reader-body" id="ov-modal-body"></div>
             </div>
           </div>
 
