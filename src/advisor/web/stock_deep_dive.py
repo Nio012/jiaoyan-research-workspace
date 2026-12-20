@@ -591,7 +591,18 @@ class StockDeepDiveService:
                 "输出正文预算：不设显式正文上限。请以完整覆盖研究框架为准；"
                 "API 输出 Token 上限仅用于防止接口提前截断，且包含 reasoning token。"
             )
-        task = "\n\n".join([
+        quant_anchors = (
+            (stock_data.get("market") or {}).get("quant_anchors")
+            if isinstance(stock_data.get("market"), dict)
+            else None
+        ) or stock_data.get("quant_anchors")
+        peer_comp = (
+            (stock_data.get("business") or {}).get("peer_comp")
+            if isinstance(stock_data.get("business"), dict)
+            else None
+        ) or stock_data.get("peer_comp")
+
+        sections = [
             "# 本次股票",
             f"- 股票：{stock_name}（{stock_code}）",
             f"- 用户关注点：{focus or '无'}",
@@ -599,12 +610,25 @@ class StockDeepDiveService:
             cninfo_model_input,
             "# 东方财富个股时点行情快照",
             _compact(quote, 5000),
+        ]
+        if isinstance(quant_anchors, dict) and quant_anchors.get("available"):
+            sections.extend([
+                "# 60–120 日硬量化锚（无未来函数 3–5 年估值分位 × 90 日一致预期修正 × 120 日筹码/解禁排雷）",
+                _compact(quant_anchors, 12000),
+            ])
+        if isinstance(peer_comp, dict) and peer_comp.get("peers"):
+            sections.extend([
+                "# 同赛道可比公司横向对比矩阵（Peer Comp）",
+                _compact(peer_comp, 8000),
+            ])
+        sections.extend([
             "# a-stock-data 结构化公司与财务数据",
             _compact(stock_data, 40000),
             "# 输出要求",
             output_budget_rule,
-            "严格执行已加载 Skill 和模块。明确区分事实、模型计算、市场预期、判断与数据缺口；讨论当日涨跌幅所代表的时点资金反馈；每项结论给出验证和证伪指标；不得输出直接下单指令。",
+            "严格执行已加载 Skill 和模块。明确区分事实、模型计算、市场预期、判断与数据缺口；面向 60–120 个交易日持股周期，必须优先引用无未来函数 PE-TTM/PB 分位、90 日一致预期上修/下修幅度、未来 120 日限售解禁与股东户数/融资趋势，并结合同赛道可比公司对比说明性价比；当日涨跌幅仅作时点资金反馈参考；每项结论给出验证和证伪指标；不得输出直接下单指令。",
         ])
+        task = "\n\n".join(sections)
         return [
             {"role": "system", "content": bundle.content},
             {"role": "user", "content": task},

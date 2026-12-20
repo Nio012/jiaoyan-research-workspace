@@ -383,6 +383,15 @@ def _get_stock_reports(ctx: RouteContext) -> RouteResult:
     return 200, ctx.app.db.list_stock_deep_dive_reports(ctx.q("q"))
 
 
+def _get_stock_quant_anchors(ctx: RouteContext) -> RouteResult:
+    from advisor.analysis.stock_quant_anchors import fetch_stock_quant_anchors
+
+    code = normalize_stock_code(ctx.q("code"))
+    if not code:
+        raise ApiError("缺少股票代码参数 code", 400)
+    return 200, fetch_stock_quant_anchors(code, project_root=ctx.app.project_root)
+
+
 def _get_stock_report_detail(ctx: RouteContext, match: re.Match[str]) -> RouteResult:
     report = ctx.app.db.get_stock_deep_dive_report(match.group(1))
     if not report:
@@ -658,6 +667,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/ideas": _get_ideas,
         "/api/profiles": _get_profiles,
         "/api/stocks/reports": _get_stock_reports,
+        "/api/stocks/quant-anchors": _get_stock_quant_anchors,
         "/api/industry/reports": _get_industry_reports,
         "/api/attribution/trades": _get_attribution_trades,
         "/api/attribution/reviews": _get_attribution_reviews,

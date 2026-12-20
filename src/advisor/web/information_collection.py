@@ -302,6 +302,17 @@ class AStockDataProvider:
             return
         try:
             self._bundle = self.connector.fetch_stock_bundle(code, name, mode)
+            if isinstance(self._bundle, dict):
+                try:
+                    from advisor.analysis.stock_quant_anchors import fetch_stock_quant_anchors
+
+                    anchors = fetch_stock_quant_anchors(code)
+                    if anchors.get("available"):
+                        self._bundle.setdefault("market", {})
+                        if isinstance(self._bundle["market"], dict):
+                            self._bundle["market"]["quant_anchors"] = anchors
+                except Exception:
+                    pass
             cache_path = self._bundle_cache_path(code)
             if cache_path is not None and isinstance(self._bundle, dict) and self._bundle.get("fetched_at"):
                 _write_json_atomic(cache_path, self._bundle)
