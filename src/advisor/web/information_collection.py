@@ -313,6 +313,16 @@ class AStockDataProvider:
                             self._bundle["market"]["quant_anchors"] = anchors
                 except Exception:
                     pass
+                try:
+                    from advisor.analysis.industry_prosperity_and_peers import fetch_peer_comp_matrix
+
+                    peer_comp = fetch_peer_comp_matrix(code, max_peers=5)
+                    if peer_comp.get("available"):
+                        self._bundle.setdefault("business", {})
+                        if isinstance(self._bundle["business"], dict):
+                            self._bundle["business"]["peer_comp"] = peer_comp
+                except Exception:
+                    pass
             cache_path = self._bundle_cache_path(code)
             if cache_path is not None and isinstance(self._bundle, dict) and self._bundle.get("fetched_at"):
                 _write_json_atomic(cache_path, self._bundle)
@@ -421,6 +431,16 @@ class EastmoneyResearchProvider:
             has_data = bool(section.get("primary_board") or section.get("leader_count"))
         elif operation == "industry_constituents":
             has_data = bool(section.get("companies"))
+            if has_data and not section.get("quarterly_prosperity"):
+                try:
+                    from advisor.analysis.industry_prosperity_and_peers import fetch_industry_quarterly_prosperity
+
+                    qp = fetch_industry_quarterly_prosperity(section.get("companies") or [], max_samples=8)
+                    if qp.get("available"):
+                        section = dict(section)
+                        section["quarterly_prosperity"] = qp
+                except Exception:
+                    pass
         else:
             has_data = bool(section.get("items"))
         payload = {

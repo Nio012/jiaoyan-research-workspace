@@ -392,6 +392,26 @@ def _get_stock_quant_anchors(ctx: RouteContext) -> RouteResult:
     return 200, fetch_stock_quant_anchors(code, project_root=ctx.app.project_root)
 
 
+def _get_stock_peer_comp(ctx: RouteContext) -> RouteResult:
+    from advisor.analysis.industry_prosperity_and_peers import fetch_peer_comp_matrix
+
+    code = normalize_stock_code(ctx.q("code"))
+    if not code:
+        raise ApiError("缺少股票代码参数 code", 400)
+    return 200, fetch_peer_comp_matrix(code, max_peers=5)
+
+
+def _get_report_tracking(ctx: RouteContext) -> RouteResult:
+    report_type = ctx.q("type")
+    return 200, ctx.app.db.list_report_tracking(report_type=report_type)
+
+
+def _post_report_tracking_refresh(ctx: RouteContext) -> RouteResult:
+    from advisor.analysis.report_postmortem import refresh_stock_report_tracking
+
+    return 200, refresh_stock_report_tracking(ctx.app.db, ctx.app.project_root)
+
+
 def _get_stock_report_detail(ctx: RouteContext, match: re.Match[str]) -> RouteResult:
     report = ctx.app.db.get_stock_deep_dive_report(match.group(1))
     if not report:
@@ -661,6 +681,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/watchlist": _get_watchlist,
         "/api/pipeline": _get_pipeline,
         "/api/reports": _get_reports,
+        "/api/reports/tracking": _get_report_tracking,
         "/api/research-runs": _get_research_runs,
         "/api/research-sessions": _get_research_sessions,
         "/api/conversations": _get_conversations,
@@ -668,6 +689,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/profiles": _get_profiles,
         "/api/stocks/reports": _get_stock_reports,
         "/api/stocks/quant-anchors": _get_stock_quant_anchors,
+        "/api/stocks/peer-comp": _get_stock_peer_comp,
         "/api/industry/reports": _get_industry_reports,
         "/api/attribution/trades": _get_attribution_trades,
         "/api/attribution/reviews": _get_attribution_reviews,
@@ -680,6 +702,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/stocks/documents/upload": _post_stock_documents_upload,
         "/api/reports/generate": _post_reports_generate,
         "/api/reports/sync": _post_reports_sync,
+        "/api/reports/tracking/refresh": _post_report_tracking_refresh,
         "/api/stocks/reports/generate": _post_stock_reports_generate,
         "/api/stocks/reports/import": _post_stock_reports_import,
         "/api/overview/synthesize": _post_overview_synthesize,

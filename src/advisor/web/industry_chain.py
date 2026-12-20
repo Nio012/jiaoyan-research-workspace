@@ -255,6 +255,28 @@ class IndustryChainService:
                         f"  - [{dlabel}｜{ev.get('published_at','')}] ({ev.get('source','')}) {ev.get('title','')} — {str(ev.get('summary') or '')[:140]}"
                     )
 
+        # 5.5 Industry Quarterly Prosperity & Inventory Cycle Dashboard (Stage 3)
+        cons_sec = cls._extract_free_section(items.get("industry.constituents") or {})
+        q_pros = cons_sec.get("quarterly_prosperity") if isinstance(cons_sec, dict) else None
+        if isinstance(q_pros, dict) and q_pros.get("available") and q_pros.get("quarters"):
+            lines.extend([
+                "",
+                f"#### 产业链季度财报景气与库存周期聚合（样本 {len(q_pros.get('sample_companies') or [])} 家核心公司 · 判定：{q_pros.get('cycle_stage') or '待定'}）",
+                "| 报告期 | 样本数 | 营收同比中位 | 净利同比中位 | 毛利率中位 | ROE中位 | 存货同比中位 | 净现比中位 |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            for q in q_pros["quarters"]:
+                def _fp(v):
+                    return f"{float(v):+.2f}%" if isinstance(v, (int, float)) else "--"
+                def _fv(v, suf="%"):
+                    return f"{float(v):.2f}{suf}" if isinstance(v, (int, float)) else "--"
+                lines.append(
+                    f"| {q.get('report_date','')} | {q.get('sample_count',0)} | {_fp(q.get('revenue_yoy_median_pct'))} "
+                    f"| {_fp(q.get('profit_yoy_median_pct'))} | {_fv(q.get('gross_margin_median_pct'))} "
+                    f"| {_fv(q.get('roe_median_pct'))} | {_fp(q.get('inventory_yoy_median_pct'))} "
+                    f"| {_fv(q.get('ocf_to_profit_median'), 'x')} |"
+                )
+
         # 6. Explicit Data Availability & Source Provenance Audit (honest verification tiering)
         loaded_fields = []
         backfilled_names = [f"{c.get('name')}({c.get('code')})" for c in companies if c.get("backfilled")]
