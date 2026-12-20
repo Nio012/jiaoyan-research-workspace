@@ -1782,6 +1782,152 @@ body.etf-mode .workspace {
   .ov-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+/* 双温度计 + 政策快讯 + 资料投喂箱 */
+.ov-dual-thermo {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ov-thermo-card {
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ov-thermo-score {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-thermo-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ov-omo-box, .ov-nt-box {
+  background: var(--card-soft);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-omo-box.net-pos, .ov-nt-box.buy { background: #f0fdf4; border-left-color: var(--down); color: #14532d; }
+.ov-omo-box.net-neg, .ov-nt-box.sell { background: #fef2f2; border-left-color: var(--up); color: #7f1d1d; }
+
+.ov-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.ov-mini-metric {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ov-mini-metric span { font-size: 10.5px; color: var(--muted); }
+.ov-mini-metric b { font-size: 13.5px; color: var(--title); font-variant-numeric: tabular-nums; }
+.ov-mini-metric small { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ov-breakdown {
+  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+  font-size: 11.5px;
+}
+
+.ov-breakdown summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.ov-comp-row {
+  display: grid;
+  grid-template-columns: 1.2fr 0.9fr 0.6fr 1.6fr;
+  gap: 6px;
+  padding: 5px 4px;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 11px;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-news-list, .ov-brief-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 310px;
+  overflow-y: auto;
+}
+
+.ov-news-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ov-news-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.ov-news-title {
+  font-size: 12.5px;
+  color: var(--title);
+  line-height: 1.45;
+}
+
+.ov-brief-item {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--teal);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-brief-item.disabled { opacity: .55; border-left-color: #94a3b8; }
+
+.ov-brief-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ov-brief-excerpt {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+@media (max-width: 1180px) {
+  .ov-dual-thermo { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 1100px) {
   .report-layout, .ideas-layout, .chat-layout, .settings-layout {
     grid-template-columns: 1fr;

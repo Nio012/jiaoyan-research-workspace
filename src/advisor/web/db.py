@@ -183,6 +183,43 @@ class ResearchDatabase:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_overview_syntheses_created ON overview_syntheses(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS macro_sentiment_snapshots (
+                    snapshot_date TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS research_briefings (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '宏观政策',
+                    source TEXT NOT NULL DEFAULT '手动投喂',
+                    source_date TEXT NOT NULL DEFAULT '',
+                    content_text TEXT NOT NULL,
+                    original_filename TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_briefings_updated ON research_briefings(enabled DESC, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS full_pipeline_runs (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    step_index INTEGER NOT NULL DEFAULT 0,
+                    step_total INTEGER NOT NULL DEFAULT 3,
+                    stage_label TEXT NOT NULL DEFAULT '等待启动',
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    include_premarket INTEGER NOT NULL DEFAULT 1,
+                    premarket_report_id TEXT NOT NULL DEFAULT '',
+                    synthesis_id TEXT NOT NULL DEFAULT '',
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
                 """
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(reports)").fetchall()}
@@ -935,6 +972,128 @@ class ResearchDatabase:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def save_macro_snapshot(self, snapshot_date: str, payload: dict[str, Any]) -> None:
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO macro_sentiment_snapshots (snapshot_date, payload_json, updated_at)
+                   VALUES (?,?,?) ON CONFLICT(snapshot_date) DO UPDATE SET
+                   payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
+                (snapshot_date, _json_dumps(payload), now),
+            )
+
+    def list_macro_snapshots(self, limit: int = 260) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT snapshot_date, payload_json, updated_at FROM macro_sentiment_snapshots ORDER BY snapshot_date DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = _json_loads(item.pop("payload_json"), {})
+            out.append(item)
+        return out
+
+    def list_briefings(self, *, only_enabled: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM research_briefings"
+        if only_enabled:
+            sql += " WHERE enabled=1"
+        sql += " ORDER BY enabled DESC, updated_at DESC"
+        with self.connection() as conn:
+            rows = [dict(row) for row in conn.execute(sql).fetchall()]
+        for r in rows:
+            r["enabled"] = bool(r.get("enabled"))
+            r["char_count"] = len(str(r.get("content_text") or ""))
+        return rows
+
+    def save_briefing(self, data: dict[str, Any], briefing_id: str | None = None) -> dict[str, Any]:
+        bid = str(briefing_id or data.get("id") or uuid.uuid4().hex[:12])
+        now = utc_now()
+        title = str(data.get("title") or "").strip()
+        content = str(data.get("content_text") or "").strip()
+        if not title or not content:
+            raise ValueError("资料标题和正文内容不能为空")
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO research_briefings
+                   (id,title,category,source,source_date,content_text,original_filename,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   title=excluded.title,category=excluded.category,source=excluded.source,
+                   source_date=excluded.source_date,content_text=excluded.content_text,
+                   original_filename=excluded.original_filename,enabled=excluded.enabled,updated_at=excluded.updated_at""",
+                (
+                    bid,
+                    title[:140],
+                    str(data.get("category") or "宏观政策").strip(),
+                    str(data.get("source") or "手动投喂").strip(),
+                    str(data.get("source_date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()).strip(),
+                    content,
+                    str(data.get("original_filename") or "").strip(),
+                    int(bool(data.get("enabled", True))),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM research_briefings WHERE id=?", (bid,)).fetchone()
+        res = dict(row) if row else {}
+        if res:
+            res["enabled"] = bool(res.get("enabled"))
+            res["char_count"] = len(str(res.get("content_text") or ""))
+        return res
+
+    def toggle_briefing(self, briefing_id: str, enabled: bool) -> dict[str, Any]:
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE research_briefings SET enabled=?, updated_at=? WHERE id=?",
+                (int(bool(enabled)), now, briefing_id),
+            )
+            row = conn.execute("SELECT * FROM research_briefings WHERE id=?", (briefing_id,)).fetchone()
+        res = dict(row) if row else {}
+        if res:
+            res["enabled"] = bool(res.get("enabled"))
+            res["char_count"] = len(str(res.get("content_text") or ""))
+        return res
+
+    def delete_briefing(self, briefing_id: str) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM research_briefings WHERE id=?", (briefing_id,))
+        return cur.rowcount == 1
+
+    def create_full_pipeline_run(self, *, profile_id: str, include_premarket: bool = True) -> dict[str, Any]:
+        rid = uuid.uuid4().hex[:12]
+        now = utc_now()
+        step_total = 3 if include_premarket else 2
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO full_pipeline_runs
+                   (id,status,step_index,step_total,stage_label,profile_id,include_premarket,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (rid, "running", 0, step_total, "准备启动全量推演…", profile_id, int(bool(include_premarket)), now, now),
+            )
+        return self.get_full_pipeline_run(rid) or {}
+
+    def update_full_pipeline_run(self, run_id: str, **values: Any) -> dict[str, Any]:
+        allowed = {"status", "step_index", "step_total", "stage_label", "premarket_report_id", "synthesis_id", "warnings_json", "error_message", "finished_at"}
+        clean = {k: v for k, v in values.items() if k in allowed}
+        clean["updated_at"] = utc_now()
+        sql = "UPDATE full_pipeline_runs SET " + ",".join(f"{k}=?" for k in clean) + " WHERE id=?"
+        with self.connection() as conn:
+            conn.execute(sql, [*clean.values(), run_id])
+        return self.get_full_pipeline_run(run_id) or {}
+
+    def get_full_pipeline_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM full_pipeline_runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            return None
+        res = dict(row)
+        res["include_premarket"] = bool(res.get("include_premarket"))
+        res["warnings"] = _json_loads(res.pop("warnings_json", "[]"), [])
+        return res
+
     def save_snapshot_item(self, snapshot_id: str, data: dict[str, Any]) -> dict[str, Any]:
         with self.connection() as conn:
             snapshot = conn.execute("SELECT status FROM data_snapshots WHERE id=?", (snapshot_id,)).fetchone()
@@ -1145,3 +1304,125 @@ class ResearchDatabase:
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def save_macro_snapshot(self, snapshot_date: str, payload: dict[str, Any]) -> None:
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO macro_sentiment_snapshots (snapshot_date, payload_json, updated_at)
+                   VALUES (?,?,?) ON CONFLICT(snapshot_date) DO UPDATE SET
+                   payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
+                (snapshot_date, _json_dumps(payload), now),
+            )
+
+    def list_macro_snapshots(self, limit: int = 260) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT snapshot_date, payload_json, updated_at FROM macro_sentiment_snapshots ORDER BY snapshot_date DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = _json_loads(item.pop("payload_json"), {})
+            out.append(item)
+        return out
+
+    def list_briefings(self, *, only_enabled: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM research_briefings"
+        if only_enabled:
+            sql += " WHERE enabled=1"
+        sql += " ORDER BY enabled DESC, updated_at DESC"
+        with self.connection() as conn:
+            rows = [dict(row) for row in conn.execute(sql).fetchall()]
+        for r in rows:
+            r["enabled"] = bool(r.get("enabled"))
+            r["char_count"] = len(str(r.get("content_text") or ""))
+        return rows
+
+    def save_briefing(self, data: dict[str, Any], briefing_id: str | None = None) -> dict[str, Any]:
+        bid = str(briefing_id or data.get("id") or uuid.uuid4().hex[:12])
+        now = utc_now()
+        title = str(data.get("title") or "").strip()
+        content = str(data.get("content_text") or "").strip()
+        if not title or not content:
+            raise ValueError("资料标题和正文内容不能为空")
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO research_briefings
+                   (id,title,category,source,source_date,content_text,original_filename,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   title=excluded.title,category=excluded.category,source=excluded.source,
+                   source_date=excluded.source_date,content_text=excluded.content_text,
+                   original_filename=excluded.original_filename,enabled=excluded.enabled,updated_at=excluded.updated_at""",
+                (
+                    bid,
+                    title[:140],
+                    str(data.get("category") or "宏观政策").strip(),
+                    str(data.get("source") or "手动投喂").strip(),
+                    str(data.get("source_date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()).strip(),
+                    content,
+                    str(data.get("original_filename") or "").strip(),
+                    int(bool(data.get("enabled", True))),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM research_briefings WHERE id=?", (bid,)).fetchone()
+        res = dict(row) if row else {}
+        if res:
+            res["enabled"] = bool(res.get("enabled"))
+            res["char_count"] = len(str(res.get("content_text") or ""))
+        return res
+
+    def toggle_briefing(self, briefing_id: str, enabled: bool) -> dict[str, Any]:
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE research_briefings SET enabled=?, updated_at=? WHERE id=?",
+                (int(bool(enabled)), now, briefing_id),
+            )
+            row = conn.execute("SELECT * FROM research_briefings WHERE id=?", (briefing_id,)).fetchone()
+        res = dict(row) if row else {}
+        if res:
+            res["enabled"] = bool(res.get("enabled"))
+            res["char_count"] = len(str(res.get("content_text") or ""))
+        return res
+
+    def delete_briefing(self, briefing_id: str) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM research_briefings WHERE id=?", (briefing_id,))
+        return cur.rowcount == 1
+
+    def create_full_pipeline_run(self, *, profile_id: str, include_premarket: bool = True) -> dict[str, Any]:
+        rid = uuid.uuid4().hex[:12]
+        now = utc_now()
+        step_total = 3 if include_premarket else 2
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO full_pipeline_runs
+                   (id,status,step_index,step_total,stage_label,profile_id,include_premarket,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (rid, "running", 0, step_total, "准备启动全量推演…", profile_id, int(bool(include_premarket)), now, now),
+            )
+        return self.get_full_pipeline_run(rid) or {}
+
+    def update_full_pipeline_run(self, run_id: str, **values: Any) -> dict[str, Any]:
+        allowed = {"status", "step_index", "step_total", "stage_label", "premarket_report_id", "synthesis_id", "warnings_json", "error_message", "finished_at"}
+        clean = {k: v for k, v in values.items() if k in allowed}
+        clean["updated_at"] = utc_now()
+        sql = "UPDATE full_pipeline_runs SET " + ",".join(f"{k}=?" for k in clean) + " WHERE id=?"
+        with self.connection() as conn:
+            conn.execute(sql, [*clean.values(), run_id])
+        return self.get_full_pipeline_run(run_id) or {}
+
+    def get_full_pipeline_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM full_pipeline_runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            return None
+        res = dict(row)
+        res["include_premarket"] = bool(res.get("include_premarket"))
+        res["warnings"] = _json_loads(res.pop("warnings_json", "[]"), [])
+        return res

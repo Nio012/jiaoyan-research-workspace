@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>椒盐研究 · A股研究工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237c1d1c'/%3E%3Cstop offset='58%25' stop-color='%2321100d'/%3E%3Cstop offset='100%25' stop-color='%235b3b1f'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='3' y='3' width='58' height='58' rx='12' fill='url(%23g)' stroke='%2390632b' stroke-width='3'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-weight='700' fill='%23f0cf85' font-family='Songti SC,STSong,Noto Serif SC,serif'%3E%E6%A4%92%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./styles.css?v=20261220d">
-  <link rel="stylesheet" href="./report-controls.css?v=20261220d">
+  <link rel="stylesheet" href="./styles.css?v=20261220e">
+  <link rel="stylesheet" href="./report-controls.css?v=20261220e">
 </head>
 <body>
   <div class="demo-ribbon">
@@ -28,7 +28,7 @@
         </div>
         <nav id="nav" class="topnav" aria-label="主导航">
           <button class="nav-item active" data-view="overview">决策总览</button>
-          <button class="nav-item" data-view="reports">研究报告</button>
+          <button class="nav-item" data-view="reports">盘前推演</button>
           <button class="nav-item" data-view="sessions" hidden>研究会话</button>
           <button class="nav-item" data-view="stocks">个股分析</button>
           <button class="nav-item" data-view="industry">行业研究</button>
@@ -40,10 +40,9 @@
         </nav>
       </div>
       <div class="top-actions">
-        <span class="pipeline-pill" id="topbar-pipeline-pill" title="数据管线当前状态">静态演示</span>
-        <span class="status-dot"><i></i>脱敏快照</span>
-        <a class="button primary mini" href="https://github.com/Nio012/jiaoyan-research-workspace" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">GitHub 部署 ↗</a>
-        <button class="button secondary mini" id="open-etf-window" title="在独立浏览器标签页打开公开 ETF 申赎面板">独立打开 ETF ↗</button>
+        <span class="pipeline-pill" id="topbar-pipeline-pill" title="数据管线当前状态">管线待命</span>
+        <span class="status-dot"><i></i>本地数据库</span>
+        <button class="button secondary mini" id="open-etf-window" title="在独立浏览器标签页打开 ETF 申赎面板（双开对照）">独立打开 ETF ↗</button>
         <button class="button secondary mini" id="sync-reports">同步报告</button>
       </div>
     </header>
@@ -73,21 +72,83 @@
             </div>
             <div class="ov-hero-right">
               <select id="ov-profile" title="选择综合研判推理模型"></select>
-              <input id="ov-focus" placeholder="本次综合研判侧重点（选填，如：科技 vs 红利配置）">
+              <input id="ov-focus" placeholder="本次全量推演侧重点（选填，如：央行净投放与科技风格）">
               <div class="ov-hero-btns">
+                <label class="check" style="margin-right:auto;font-size:11.5px;"><input type="checkbox" id="ov-include-premarket" checked> 联动执行盘前推演</label>
                 <button class="button secondary mini" id="ov-refresh">刷新实时数据</button>
-                <button class="button primary" id="ov-synthesize">✦ 一键综合研判</button>
+                <button class="button primary" id="ov-synthesize">⚡ 一键全量推演</button>
               </div>
+              <div id="ov-run-status" class="job-status" hidden></div>
             </div>
           </div>
 
-          <div class="ov-kpi-grid" id="ov-kpi-grid">
-            <div class="ov-kpi panel"><span class="ov-kpi-label">宏观风偏温度</span><b class="ov-kpi-val">--</b><small>加载中…</small></div>
-            <div class="ov-kpi panel"><span class="ov-kpi-label">全 A 两市成交额</span><b class="ov-kpi-val">--</b><small>同花顺指数实时</small></div>
-            <div class="ov-kpi panel"><span class="ov-kpi-label">风格剪刀差</span><b class="ov-kpi-val">--</b><small>成长 vs 红利</small></div>
-            <div class="ov-kpi panel"><span class="ov-kpi-label">涨跌停情绪</span><b class="ov-kpi-val">--</b><small>封板率</small></div>
-            <div class="ov-kpi panel"><span class="ov-kpi-label">国家队 20 日净申赎</span><b class="ov-kpi-val">--</b><small>汇金十大宽基</small></div>
-            <div class="ov-kpi panel"><span class="ov-kpi-label">250 日价格分位</span><b class="ov-kpi-val">--</b><small>沪深300 / 双创</small></div>
+          <div class="ov-dual-thermo">
+            <div class="panel ov-thermo-card" id="ov-broad-macro-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">BROAD MACRO &amp; POLICY LIQUIDITY</span><h2>① 广义宏观与政策流动性温度计</h2></div>
+                <div class="ov-synth-tools">
+                  <span class="ov-thermo-score" id="ov-macro-score">--</span>
+                  <button class="button secondary mini" id="ov-toggle-omo-form">校准央行 OMO</button>
+                </div>
+              </div>
+              <div class="ov-temp-bar"><i id="ov-macro-pin" style="left:50%"></i></div>
+              <div class="ov-thermo-sub" id="ov-macro-regime">正在加载央行逆回购、中美国债、VIX 与汇率…</div>
+              <form class="ov-inline-form" id="ov-omo-form" hidden>
+                <div class="form-grid four">
+                  <label>日期<input id="omo-date" type="date" required></label>
+                  <label>当日逆回购投放(亿)<input id="omo-inj" type="number" step="0.1" required placeholder="如 1800"></label>
+                  <label>当日逆回购到期(亿)<input id="omo-mat" type="number" step="0.1" required placeholder="如 1200"></label>
+                  <label>7天操作利率(%)<input id="omo-rate" type="number" step="0.01" placeholder="1.50"></label>
+                </div>
+                <div class="form-actions"><button type="submit" class="button primary mini">保存并重算净投放</button></div>
+              </form>
+              <div class="ov-omo-box" id="ov-omo-box">央行公开市场逆回购（OMO）净投放加载中…</div>
+              <div class="ov-metric-grid" id="ov-macro-metrics"></div>
+              <details class="ov-breakdown"><summary>查看广义宏观白盒评分口径（原始值 × 权重 × 得分）</summary><div id="ov-macro-components"></div></details>
+            </div>
+
+            <div class="panel ov-thermo-card" id="ov-sentiment-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">A-SHARE SENTIMENT &amp; LEVERAGE</span><h2>② A 股市场情绪与筹码温度计</h2></div>
+                <span class="ov-thermo-score" id="ov-sent-score">--</span>
+              </div>
+              <div class="ov-temp-bar"><i id="ov-sent-pin" style="left:50%"></i></div>
+              <div class="ov-thermo-sub" id="ov-sent-regime">对标同花顺/东财编制逻辑 · 成交额 + 涨跌停封板 + 连板 + 两融</div>
+              <div class="ov-nt-box" id="ov-nt-box">国家队 ETF 双因子信号加载中…</div>
+              <div class="ov-metric-grid" id="ov-sent-metrics"></div>
+              <details class="ov-breakdown"><summary>查看 A 股情绪白盒评分口径（原始值 × 滚动分位/权重）</summary><div id="ov-sent-components"></div></details>
+            </div>
+          </div>
+
+          <div class="ov-two-col">
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">POLICY &amp; MACRO NEWS FEED</span><h2>央行 / 证监会政策与宏观要闻流</h2></div>
+                <span class="count" id="ov-news-count">0</span>
+              </div>
+              <div class="ov-news-list" id="ov-news-list"><div class="empty-state"><span>正在拉取最新政策与宏观要闻…</span></div></div>
+            </div>
+
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">RESEARCH BRIEFINGS INBOX</span><h2>外部研报与宏观/行业资料投喂箱</h2></div>
+                <button class="button secondary mini" id="ov-toggle-brief-form">＋ 投喂研报/资料</button>
+              </div>
+              <form class="ov-inline-form" id="ov-brief-form" hidden>
+                <div class="form-grid two">
+                  <label>资料标题<input id="brief-title" placeholder="例如：某券商 2027 宏观流动性与利率展望"></label>
+                  <label>资料分类<select id="brief-category"><option>宏观政策</option><option>央行流动性</option><option>行业研报</option><option>券商策略</option><option>海外研判</option></select></label>
+                </div>
+                <div class="form-grid two">
+                  <label>来源机构/作者<input id="brief-source" placeholder="如 券商研报 / 央行官网 / Antigravity"></label>
+                  <label>日期<input id="brief-date" type="date"></label>
+                </div>
+                <label>方式 A：上传研报文件（PDF / Word / MD / TXT）<input id="brief-file" type="file" accept=".pdf,.doc,.docx,.md,.txt"></label>
+                <label>方式 B：或直接粘贴研报核心摘要/原文<textarea id="brief-content" rows="4" placeholder="粘贴研报关键数据与核心结论，勾选后将在「⚡ 一键全量推演」中自动纳入综合研判…"></textarea></label>
+                <div class="form-actions"><button type="submit" class="button primary mini" id="brief-submit">保存并纳入推演</button></div>
+              </form>
+              <div class="ov-brief-list" id="ov-brief-list"><div class="empty-state"><span>还没有投喂外部研报资料</span><span>点击右上角「＋ 投喂研报/资料」上传 PDF/Word 或粘贴摘要，推演时会自动做交叉核验。</span></div></div>
+            </div>
           </div>
 
           <div class="panel ov-synth-card">
@@ -549,7 +610,7 @@
     </main>
   </div>
   <div id="toast" class="toast"></div>
-  <script src="./demo-adapter.js?v=20261220d"></script>
-  <script src="./app.js?v=20261220d"></script>
+  <script src="./demo-adapter.js?v=20261220e"></script>
+  <script src="./app.js?v=20261220e"></script>
 </body>
 </html>

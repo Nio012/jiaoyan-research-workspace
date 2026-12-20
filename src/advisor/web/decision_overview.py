@@ -1,8 +1,13 @@
 """Unified Decision Overview aggregator & one-click cross-dimensional synthesis engine."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -16,6 +21,7 @@ from advisor.connectors.research_mcp import discover
 from advisor.llm import LLMClient
 from advisor.llm.agy_cli import is_keyless_profile
 from advisor.web.db import ResearchDatabase
+from advisor.web.stock_deep_dive import _extract_doc_text, _extract_docx_text
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -204,6 +210,55 @@ def _headline_stance(macro: dict[str, Any], etf_sig: dict[str, Any] | None) -> d
     }
 
 
+def extract_briefing_file(filename: str, content_base64: str) -> tuple[str, list[str]]:
+    try:
+        raw = base64.b64decode(str(content_base64 or ""), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("上传文件内容不是有效的 base64") from exc
+    if not raw:
+        raise ValueError("上传文件不能为空")
+    if len(raw) > 25_000_000:
+        raise ValueError("单个研报文件不能超过 25MB")
+
+    suffix = Path(filename or "briefing.txt").suffix.lower() or ".txt"
+    warnings: list[str] = []
+    text = ""
+    with tempfile.TemporaryDirectory(prefix="advisor-brief-") as tmp:
+        path = Path(tmp) / f"upload{suffix}"
+        path.write_bytes(raw)
+        if suffix == ".pdf":
+            pdftotext = shutil.which("pdftotext")
+            if pdftotext:
+                res = subprocess.run([pdftotext, "-layout", str(path), "-"], capture_output=True, text=True, timeout=30, check=False)
+                text = res.stdout or ""
+                if res.returncode != 0:
+                    warnings.append("PDF 文本提取出现告警")
+            else:
+                warnings.append("本机未安装 pdftotext，无法解析 PDF 文本")
+        elif suffix == ".docx":
+            try:
+                text = _extract_docx_text(path)
+            except Exception as exc:
+                warnings.append(f"Word .docx 提取失败：{exc}")
+        elif suffix == ".doc":
+            text, w = _extract_doc_text(path)
+            if w:
+                warnings.append(w)
+        else:
+            for enc in ("utf-8", "gb18030", "gbk"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if not text:
+                text = raw.decode("utf-8", errors="ignore")
+    text = text.strip()
+    if not text:
+        raise ValueError("未能从上传文件中提取到有效文本" + (f"（{'；'.join(warnings)}）" if warnings else ""))
+    return text, warnings
+
+
 def build_decision_overview(
     db: ResearchDatabase,
     project_root: Path,
@@ -212,7 +267,7 @@ def build_decision_overview(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     resolved_etf_url = (etf_url or os.environ.get("ETF_DASHBOARD_URL") or "http://127.0.0.1:8766").rstrip("/")
-    macro = fetch_macro_thermometer(force=force_refresh)
+    macro = fetch_macro_thermometer(force=force_refresh, db=db, project_root=project_root)
     etf = fetch_etf_snapshot(resolved_etf_url, force=force_refresh)
 
     stock_reports = db.list_stock_deep_dive_reports()
@@ -221,6 +276,7 @@ def build_decision_overview(
     ideas = db.list_ideas("active")[:10]
     catalysts = db.list_catalysts(include_done=True)
     watchlist = db.list_watchlist()
+    briefings = db.list_briefings(only_enabled=False)
     portfolio = compute_portfolio_health(watchlist, stock_reports)
     syntheses = db.list_overview_syntheses(limit=8)
     mcp_configs = discover()
@@ -258,6 +314,7 @@ def build_decision_overview(
         "sector_matrix": sector_matrix,
         "portfolio": portfolio,
         "catalysts": catalysts,
+        "briefings": briefings,
         "latest_reports": {
             "daily": daily_reports,
             "stocks": stock_reports[:8],
@@ -322,34 +379,50 @@ def synthesize_decision_overview(
                 "excerpt": str(full.get("report_markdown") or "")[:1400],
             })
 
+    active_briefings = [
+        {
+            "title": b.get("title"),
+            "category": b.get("category"),
+            "source": b.get("source"),
+            "source_date": b.get("source_date"),
+            "excerpt": str(b.get("content_text") or "")[:3000],
+        }
+        for b in db.list_briefings(only_enabled=True)[:6]
+    ]
+
     compact_context = {
         "generated_at": overview["generated_at"],
         "headline": overview["headline"],
-        "macro_thermometer": overview["macro"],
+        "broad_macro_thermometer": overview["macro"].get("broad_macro"),
+        "market_sentiment_thermometer": overview["macro"].get("market_sentiment"),
+        "core_indices": overview["macro"].get("indices"),
         "etf_national_team_signal": overview["etf"].get("latest_signal"),
         "sector_etf_20d_flows": overview["sector_matrix"],
         "portfolio_health": overview["portfolio"],
         "upcoming_catalysts": [c for c in overview["catalysts"] if c.get("status") == "pending"][:12],
+        "user_uploaded_briefings": active_briefings,
         "active_ideas": overview["active_ideas"][:8],
-        "latest_daily_reports": daily_excerpts,
+        "latest_premarket_reports": daily_excerpts,
         "latest_stock_reports": stock_excerpts,
         "latest_industry_reports": industry_excerpts,
     }
 
     system_prompt = (
-        "你是「椒盐研究」统一投研决策总控官。你的任务是把宏观风偏体温计、国家队与行业 ETF 资金流、"
-        "最新盘前/行业/个股 v2.0 深度报告、核心观察池组合体检、未来硬催化剂日历以及历史观点记忆，整合成一份"
-        "高度凝练、结论先行、可直接指导研究与风控纪律的一页式《椒盐研究统一综合研判》。\n"
+        "你是「椒盐研究」统一投研决策总控官。你的任务是把广义宏观与政策温度计（央行公开市场逆回购净投放/净回笼、"
+        "中美国债收益率、VIX 恐慌指数、汇率与央行/证监会重磅新闻）、A 股市场情绪温度计（成交额、涨跌停封板率、连板高度、两融）、"
+        "国家队与行业 ETF 资金流、最新盘前推演、行业/个股 v2.0 深度报告、用户投喂的外部研报资料、核心观察池与硬催化剂日历，"
+        "整合成一份高度凝练、结论先行的一页式《椒盐研究统一综合研判》。\n"
         "硬性纪律：\n"
         "1. 严格使用简体中文与全角中文标点，阿拉伯数字，日期 YYYY-MM-DD；\n"
-        "2. 严格区分【已核实实时数据 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
+        "2. 严格区分【已核实实时数据 / 央行与政策公告 / 用户投喂研报 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
         "3. 不输出无理由的直接下单/满仓喊单指令，而是给出情景判断、仓位风险预算区间、风格倾向与明确触发/证伪条件；\n"
-        "4. 必须输出 5 个清晰章节：\n"
-        "   - ## 1. 一句话总控定调与仓位风险预算\n"
-        "   - ## 2. 宏观体温 × 国家队资金 × 行业 ETF 共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
+        "4. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点（指出与市场硬数据一致或冲突之处）；\n"
+        "5. 必须输出 5 个清晰章节：\n"
+        "   - ## 1. 一句话总控定调与仓位风险预算（广义宏观/央行净投放 × 市场情绪 × 国家队资金）\n"
+        "   - ## 2. 行业景气 × ETF 资金共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
         "   - ## 3. 核心观察池逐只行动策略与硬证伪红线（Markdown 表格）\n"
-        "   - ## 4. 近期硬催化剂应对清单与组合集中度提醒\n"
-        "   - ## 5. 观点冲突检验与反共识警示"
+        "   - ## 4. 外部投喂研报与最新盘前推演交叉核验（含硬催化剂应对）\n"
+        "   - ## 5. 反共识警示与观点冲突检验"
     )
     user_prompt = (
         f"用户本次特别关注点：{user_focus or '无，按常规全维度综合研判输出'}\n\n"

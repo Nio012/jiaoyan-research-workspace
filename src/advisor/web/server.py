@@ -34,7 +34,7 @@ from advisor.web.multi_source import MultiSourceResearchProvider
 from advisor.connectors.research_mcp import connection_status
 from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.llm.agy_cli import is_keyless_profile
-from advisor.web.decision_overview import build_decision_overview, synthesize_decision_overview
+from advisor.web.decision_overview import build_decision_overview, extract_briefing_file, synthesize_decision_overview
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -200,6 +200,84 @@ class AdvisorWebApp:
             raise RuntimeError("研究运行完成，但未找到生成报告")
         return run, report
 
+    def start_full_pipeline_run(self, *, profile_id: str, focus: str = "", include_premarket: bool = True) -> dict[str, Any]:
+        profile = self.db.get_profile(profile_id)
+        if not profile or not profile.get("enabled"):
+            raise ValueError("所选推理模型不存在或未启用")
+        run = self.db.create_full_pipeline_run(profile_id=profile_id, include_premarket=include_premarket)
+        run_id = run["id"]
+
+        def worker() -> None:
+            warnings: list[str] = []
+            step_total = 3 if include_premarket else 2
+            try:
+                self.db.update_full_pipeline_run(
+                    run_id,
+                    step_index=1,
+                    step_total=step_total,
+                    stage_label="步骤 1/3：正在刷新广义宏观、央行 OMO 净投放、A 股情绪与 ETF 资金流…" if include_premarket else "步骤 1/2：正在刷新双温度计与 ETF 资金流…",
+                )
+                try:
+                    build_decision_overview(self.db, self.project_root, force_refresh=True)
+                except Exception as exc:
+                    warnings.append(f"实时数据刷新部分异常：{exc}")
+
+                premarket_id = ""
+                if include_premarket:
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        step_index=2,
+                        step_total=step_total,
+                        stage_label="步骤 2/3：正在自动采集并生成最新「盘前推演」…",
+                        warnings_json=json.dumps(warnings, ensure_ascii=False),
+                    )
+                    try:
+                        _prun, preport = self.run_research_sync("premarket", {"profile_id": profile_id, "research_mode": "standard"})
+                        premarket_id = str(preport.get("id") or "")
+                    except Exception as exc:
+                        warnings.append(f"盘前推演生成未完成（已继续执行综合研判）：{exc}")
+
+                final_step = 3 if include_premarket else 2
+                self.db.update_full_pipeline_run(
+                    run_id,
+                    step_index=final_step,
+                    step_total=step_total,
+                    stage_label=f"步骤 {final_step}/{step_total}：正在聚合全部维度与投喂研报，生成统一综合研判…",
+                    premarket_report_id=premarket_id,
+                    warnings_json=json.dumps(warnings, ensure_ascii=False),
+                )
+                synth = synthesize_decision_overview(
+                    db=self.db,
+                    secrets=self.secrets,
+                    client=self.llm_client,
+                    project_root=self.project_root,
+                    profile_id=profile_id,
+                    user_focus=focus,
+                )
+                self.db.update_full_pipeline_run(
+                    run_id,
+                    status="completed",
+                    step_index=step_total,
+                    step_total=step_total,
+                    stage_label="全量推演已完成",
+                    premarket_report_id=premarket_id,
+                    synthesis_id=str(synth.get("id") or ""),
+                    warnings_json=json.dumps(warnings, ensure_ascii=False),
+                    finished_at=datetime.now().isoformat(timespec="seconds"),
+                )
+            except Exception as exc:
+                self.db.update_full_pipeline_run(
+                    run_id,
+                    status="failed",
+                    stage_label="全量推演失败",
+                    error_message=str(exc),
+                    warnings_json=json.dumps(warnings, ensure_ascii=False),
+                    finished_at=datetime.now().isoformat(timespec="seconds"),
+                )
+
+        threading.Thread(target=worker, daemon=True, name=f"full-pipeline-{run_id[:8]}").start()
+        return run
+
     def profiles_safe(self) -> list[dict[str, Any]]:
         profiles = self.db.list_profiles()
         for profile in profiles:
@@ -291,7 +369,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                 return self._json(build_decision_overview(self.app.db, self.app.project_root, force_refresh=force))
             if path == "/api/macro/thermometer":
                 force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                return self._json(fetch_macro_thermometer(force=force))
+                return self._json(fetch_macro_thermometer(force=force, db=self.app.db, project_root=self.app.project_root))
+            match = re.fullmatch(r"/api/overview/full-runs/([a-f0-9]+)", path)
+            if match:
+                run = self.app.db.get_full_pipeline_run(match.group(1))
+                return self._json(run) if run else self._error("推演任务不存在", 404)
+            if path == "/api/briefings":
+                return self._json(self.app.db.list_briefings())
             if path == "/api/catalysts":
                 return self._json(self.app.db.list_catalysts())
             if path == "/api/watchlist":
@@ -357,7 +441,7 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
-            body = self._body(50_000_000 if path == "/api/stocks/documents/upload" else 2_000_000)
+            body = self._body(50_000_000 if path in {"/api/stocks/documents/upload", "/api/briefings"} else 2_000_000)
             if path == "/api/research-sessions":
                 module = str(body.get("module") or "stock")
                 subject = str(body.get("subject") or "").strip()
@@ -429,6 +513,44 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                     user_focus=user_focus,
                 )
                 return self._json({"synthesis": saved, "syntheses": self.app.db.list_overview_syntheses(limit=8)}, 201)
+            if path == "/api/overview/full-run":
+                run = self.app.start_full_pipeline_run(
+                    profile_id=str(body.get("profile_id") or ""),
+                    focus=str(body.get("focus") or "").strip(),
+                    include_premarket=bool(body.get("include_premarket", True)),
+                )
+                return self._json(run, 202)
+            if path == "/api/overview/omo":
+                inj = float(body.get("injection_yi"))
+                mat = float(body.get("maturity_yi"))
+                net = round(inj - mat, 2)
+                rate = body.get("rate_pct")
+                omo_payload = {
+                    "date": str(body.get("date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())[:10],
+                    "injection_yi": round(inj, 2),
+                    "maturity_yi": round(mat, 2),
+                    "net_injection_yi": net,
+                    "rate_pct": float(rate) if rate not in (None, "") else None,
+                    "headline": str(body.get("headline") or f"央行逆回购投放 {inj:.0f} 亿、到期 {mat:.0f} 亿，净{'投放' if net >= 0 else '回笼'} {abs(net):.0f} 亿"),
+                    "source": str(body.get("source") or "手动/AI 校准"),
+                }
+                self.app.db.set_setting("pboc_omo_latest", json.dumps(omo_payload, ensure_ascii=False))
+                refreshed = fetch_macro_thermometer(force=True, db=self.app.db, project_root=self.app.project_root)
+                return self._json({"omo": omo_payload, "macro": refreshed}, 201)
+            if path == "/api/briefings":
+                warnings: list[str] = []
+                payload = dict(body)
+                if payload.get("content_base64"):
+                    extracted, warnings = extract_briefing_file(
+                        str(payload.get("filename") or "briefing.txt"),
+                        str(payload.get("content_base64") or ""),
+                    )
+                    payload["content_text"] = extracted
+                    payload["original_filename"] = str(payload.get("filename") or "")
+                    if not str(payload.get("title") or "").strip():
+                        payload["title"] = Path(payload["original_filename"]).stem
+                item = self.app.db.save_briefing(payload)
+                return self._json({"item": item, "briefings": self.app.db.list_briefings(), "warnings": warnings}, 201)
             if path == "/api/catalysts":
                 item = self.app.db.save_catalyst(body)
                 return self._json({"item": item, "catalysts": self.app.db.list_catalysts()}, 201)
@@ -507,6 +629,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             if match:
                 item = self.app.db.save_catalyst(body, event_id=match.group(1))
                 return self._json({"item": item, "catalysts": self.app.db.list_catalysts()})
+            match = re.fullmatch(r"/api/briefings/([\w-]+)", path)
+            if match:
+                if "enabled" in body and len(body) == 1:
+                    item = self.app.db.toggle_briefing(match.group(1), bool(body["enabled"]))
+                else:
+                    item = self.app.db.save_briefing(body, briefing_id=match.group(1))
+                return self._json({"item": item, "briefings": self.app.db.list_briefings()})
             match = re.fullmatch(r"/api/ideas/(\d+)", path)
             if match:
                 return self._json(self.app.db.save_idea(body, int(match.group(1))))
@@ -533,6 +662,9 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/watchlist/([\w.-]+)", path)
             if match:
                 return self._json({"deleted": self.app.db.delete_watchlist_item(match.group(1)), "watchlist": self.app.db.list_watchlist()})
+            match = re.fullmatch(r"/api/briefings/([\w-]+)", path)
+            if match:
+                return self._json({"deleted": self.app.db.delete_briefing(match.group(1)), "briefings": self.app.db.list_briefings()})
             self._error("API 路径不存在", 404)
         except ValueError as exc:
             self._error(str(exc), 404 if str(exc) == "报告不存在" else 400)

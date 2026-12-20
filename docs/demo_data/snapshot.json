@@ -122,9 +122,9 @@
     },
     "macro": {
       "fetched_at": "2026-12-18T15:00:00+08:00",
-      "sources": ["公开示例快照（本地部署后直连您自己的同花顺 fuyao MCP）"],
+      "sources": ["公开示例快照（本地部署后直连您自己的同花顺 fuyao MCP / 东方财富 / Yahoo Finance）"],
       "status": "loaded",
-      "temperature": 63.8,
+      "temperature": 66.5,
       "regime": "温和偏暖",
       "style_hint": "景气主线结构性进攻",
       "total_turnover_yi": 13466.43,
@@ -138,7 +138,71 @@
         "limit_up_count": 57,
         "limit_down_count": 20,
         "limit_break_count": 17,
-        "seal_rate_pct": 77.0
+        "seal_rate_pct": 77.0,
+        "max_ladder": 5,
+        "hot_stocks": ["中际旭创", "法拉电子", "沪电股份", "工业富联", "寒武纪"]
+      },
+      "broad_macro": {
+        "score": 63.2,
+        "regime": "宏观温和宽松（外紧内松）",
+        "bonds": {
+          "date": "2026-12-18",
+          "cn10y": 1.51,
+          "cn2y": 1.12,
+          "us10y": 4.98,
+          "cn_us_spread_bp": -347.5
+        },
+        "global_anchors": {
+          "vix": {"value": 17.39, "change": -0.62},
+          "dxy": {"value": 106.29, "change": 0.14},
+          "usdcny": {"value": 6.703, "change": -0.008}
+        },
+        "pboc_omo": {
+          "date": "2026-12-18",
+          "injection_yi": 1800,
+          "maturity_yi": 1200,
+          "net_injection_yi": 600,
+          "rate_pct": 1.40,
+          "source": "公开演示快照（本地部署自动解析央行快讯并支持手工校准）"
+        },
+        "policy_news": [
+          {
+            "time": "2026-12-18 19:30",
+            "tag": "证监会",
+            "source": "公开政策示例",
+            "title": "证监会召开专家与企业家座谈会：强调增强资本市场内在稳定性，支持中长期资金入市"
+          },
+          {
+            "time": "2026-12-18 09:20",
+            "tag": "央行OMO",
+            "source": "公开政策示例",
+            "title": "央行开展 1,800 亿元 7 天期逆回购操作，利率 1.40%，当日 1,200 亿元到期，净投放 600 亿元"
+          }
+        ],
+        "components": [
+          {"name": "央行 OMO 净投放", "value": "+600 亿", "score": 72, "weight": 0.25, "source": "央行公开市场", "note": "净投放呵护跨年资金面"},
+          {"name": "国内无风险利率 (中债10Y)", "value": "1.51%", "score": 82, "weight": 0.25, "source": "东方财富国债", "note": "低利率环境利好权益估值底"},
+          {"name": "海外无风险锚 (美债10Y)", "value": "4.98%", "score": 38, "weight": 0.20, "source": "美债利率", "note": "海外利率偏高制约外资风险偏好"},
+          {"name": "VIX 恐慌指数", "value": "17.39", "score": 68, "weight": 0.15, "source": "CBOE", "note": "处于正常温和波动区间"},
+          {"name": "汇率与美元指数", "value": "USDCNY 6.703 / DXY 106.29", "score": 56, "weight": 0.15, "source": "离岸/在岸汇市", "note": "汇率相对企稳"}
+        ]
+      },
+      "market_sentiment": {
+        "score": 66.5,
+        "regime": "温和偏暖",
+        "style_hint": "短线红利防御，硬科技与景气主线分化",
+        "history_days": 14,
+        "margin": {
+          "date": "2026-12-17",
+          "total_balance_yi": 22328.93,
+          "net_buy_yi": 33.6
+        },
+        "components": [
+          {"name": "两市成交额活跃度", "value": "13,466.4 亿", "score": 72, "weight": 0.30, "source": "同花顺 fuyao", "note": "站稳万亿上方，支撑结构行情"},
+          {"name": "涨跌停与封板率", "value": "57涨 / 20跌 (封板77%)", "score": 66, "weight": 0.25, "source": "同花顺 fuyao", "note": "赚钱效应尚可，炸板可控"},
+          {"name": "全市场两融杠杆", "value": "22,328.9 亿 (+33.6亿)", "score": 65, "weight": 0.25, "source": "东方财富两融", "note": "融资余额小幅净买入"},
+          {"name": "连板高度与风格广度", "value": "5 连板 / 科创+0.33pp", "score": 60, "weight": 0.20, "source": "同花顺指数", "note": "热点轮动有序，未见极端过热"}
+        ]
       },
       "indices": [
         {"code": "000001.SH", "name": "上证指数", "group": "大盘", "last_price": 3619.74, "change_pct": 0.10, "turnover_yi": 6204.27},
@@ -151,6 +215,18 @@
       ],
       "data_gaps": []
     },
+    "briefings": [
+      {
+        "id": "demo-brief-1",
+        "title": "【示例资料】北美四大云厂 2027 年 AI 资本开支追踪要点",
+        "category": "行业研报",
+        "source": "公开演示样板",
+        "source_date": "2026-12-18",
+        "enabled": true,
+        "char_count": 215,
+        "content_text": "本地部署后，您可将券商宏观策略、行业深度研报（PDF/Word/TXT）或纪要摘要上传或粘贴至本投喂箱。勾选启用后，点击「一键全量推演」时系统会自动将这些资料与双温度计、国家队 ETF 资金流及观察池个股交叉核验，避免单一信源盲区。"
+      }
+    ],
     "etf": {
       "online": true,
       "url": "https://nio012.github.io/jiaoyan-etf-flow/",

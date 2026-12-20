@@ -308,7 +308,7 @@ function markdown(text = "") {
 const viewMeta = {
   overview: ["DECISION OVERVIEW", "决策总览"],
   sessions: ["RESEARCH SESSION", "研究会话"],
-  reports: ["DAILY RESEARCH", "研究报告"],
+  reports: ["PREMARKET DEDUCTION", "盘前推演"],
   stocks: ["STOCK DEEP DIVE", "个股分析"],
   industry: ["INDUSTRY CHAIN", "行业研究"],
   attribution: ["ATTRIBUTION REVIEW", "持仓归因"],
@@ -416,53 +416,78 @@ function renderOverview() {
   $("#ov-style-tilt").textContent = `风格倾向：${headline.style_tilt || "--"} ｜ 快照时间：${formatReportTime(ov.generated_at)}`;
 
   const fuyaoList = ov.data_layer?.fuyao_configured || [];
+  const activeBriefCount = (ov.briefings || []).filter((b) => b.enabled).length;
   $("#ov-source-strip").innerHTML = [
     `<span class="ov-src-tag ${fuyaoList.length ? "ok" : "warn"}">● 同花顺 fuyao MCP：${fuyaoList.length ? `已接入 ${fuyaoList.length} 通道` : "未配置"}</span>`,
     `<span class="ov-src-tag ${etf.online ? "ok" : "warn"}">● ETF 资金面板：${etf.online ? "在线联动" : "离线（未启动 8766）"}</span>`,
-    `<span class="ov-src-tag">● 个股深度报告：${(ov.latest_reports?.stocks || []).length} 份 ｜ 活跃观点：${(ov.active_ideas || []).length} 条</span>`,
+    `<span class="ov-src-tag">● 个股报告：${(ov.latest_reports?.stocks || []).length} 份 ｜ 启用研报资料：${activeBriefCount} 份 ｜ 活跃观点：${(ov.active_ideas || []).length} 条</span>`,
   ].join("");
 
-  const tempVal = macro.temperature;
-  const tempPos = tempVal != null ? Math.max(2, Math.min(98, Number(tempVal))) : 50;
+  // --- Thermometer 1: Broad Macro & Policy Liquidity ---
+  const bm = macro.broad_macro || {};
+  const bonds = bm.bonds || {};
+  const glob = bm.global_anchors || {};
+  const omo = bm.pboc_omo || {};
+  const bmScore = bm.score;
+  $("#ov-macro-score").textContent = bmScore != null ? `${bmScore} / 100` : "--";
+  $("#ov-macro-pin").style.left = `${bmScore != null ? Math.max(2, Math.min(98, Number(bmScore))) : 50}%`;
+  $("#ov-macro-regime").textContent = `${bm.regime || "等待数据"} ｜ 利率截止 ${bonds.date || "--"}`;
+
+  const omoBox = $("#ov-omo-box");
+  const netOmo = omo.net_injection_yi;
+  omoBox.className = `ov-omo-box ${netOmo > 0 ? "net-pos" : netOmo < 0 ? "net-neg" : ""}`;
+  if (netOmo !== null && netOmo !== undefined) {
+    const dir = netOmo > 0 ? "净投放" : netOmo < 0 ? "净回笼" : "完全对冲（0）";
+    omoBox.innerHTML = `<b>央行公开市场逆回购（${esc(omo.date || "--")}）：${dir} ${Math.abs(Number(netOmo)).toFixed(0)} 亿元</b><br><small>当日投放 ${omo.injection_yi ?? "--"} 亿 − 到期 ${omo.maturity_yi ?? "--"} 亿${omo.rate_pct ? ` ｜ 7天利率 ${omo.rate_pct}%` : ""} ｜ 来源：${esc(omo.source || "央行")}</small>`;
+  } else {
+    omoBox.innerHTML = `<b>央行公开市场逆回购（OMO）净投放：暂未自动抓到</b><br><small>${esc(omo.headline || "点击右上角「校准央行 OMO」可 5 秒录入当日投放与到期金额")}</small>`;
+  }
+
+  const vix = glob.vix?.value;
+  const dxy = glob.dxy?.value;
+  const cny = glob.usdcny?.value;
+  $("#ov-macro-metrics").innerHTML = `
+    <div class="ov-mini-metric"><span>中国 10Y 国债</span><b>${bonds.cn10y != null ? `${Number(bonds.cn10y).toFixed(2)}%` : "--"}</b><small>2Y: ${bonds.cn2y != null ? `${Number(bonds.cn2y).toFixed(2)}%` : "--"}</small></div>
+    <div class="ov-mini-metric"><span>美国 10Y 美债</span><b class="${bonds.us10y >= 4.5 ? "c-up" : ""}">${bonds.us10y != null ? `${Number(bonds.us10y).toFixed(2)}%` : "--"}</b><small>中美利差 ${bonds.cn_us_spread_bp != null ? `${bonds.cn_us_spread_bp} bp` : "--"}</small></div>
+    <div class="ov-mini-metric"><span>VIX 恐慌指数</span><b class="${vix >= 25 ? "c-up" : vix <= 15 ? "c-down" : ""}">${vix != null ? Number(vix).toFixed(2) : "--"}</b><small>${glob.vix?.change != null ? `日变动 ${fmtSigned(glob.vix.change, 2)}` : "CBOE"}</small></div>
+    <div class="ov-mini-metric"><span>美元指数 DXY</span><b>${dxy != null ? Number(dxy).toFixed(2) : "--"}</b><small>${glob.dxy?.change != null ? `日变动 ${fmtSigned(glob.dxy.change, 2)}` : "--"}</small></div>
+    <div class="ov-mini-metric"><span>美元兑人民币</span><b>${cny != null ? Number(cny).toFixed(3) : "--"}</b><small>${glob.usdcny?.change != null ? `日变动 ${fmtSigned(glob.usdcny.change, 3)}` : "--"}</small></div>
+    <div class="ov-mini-metric"><span>政策快讯条数</span><b>${(bm.policy_news || []).length} 条</b><small>央行 / 证监会 / 美联储</small></div>
+  `;
+  renderScoreComponents("#ov-macro-components", bm.components || []);
+
+  // --- Thermometer 2: A-Share Sentiment & Leverage ---
+  const ms = macro.market_sentiment || {};
+  const margin = ms.margin || {};
+  const msScore = ms.score ?? macro.temperature;
+  $("#ov-sent-score").textContent = msScore != null ? `${msScore} / 100` : "--";
+  $("#ov-sent-pin").style.left = `${msScore != null ? Math.max(2, Math.min(98, Number(msScore))) : 50}%`;
+  $("#ov-sent-regime").textContent = `${ms.regime || macro.regime || "--"} · ${ms.style_hint || macro.style_hint || ""}（历史样本 ${ms.history_days || 0} 天）`;
+
+  const ntBox = $("#ov-nt-box");
+  const ntFlow = sig?.nt_flow_20d;
+  ntBox.className = `ov-nt-box ${sig?.signal === "BUY_HIGH_PROB" ? "buy" : sig?.signal === "SELL_TOP_WARN" ? "sell" : ""}`;
+  if (sig) {
+    ntBox.innerHTML = `<b>国家队 ETF 20 日净申赎：${fmtSigned(ntFlow, 1, " 亿")} ｜ 沪深300 250日分位 ${Number(sig.hs300_pct_250).toFixed(1)}%</b><br><small>${esc(sig.headline || "")}（创 ${Number(sig.cyb_pct_250).toFixed(1)}% / 科 ${Number(sig.kc50_pct_250).toFixed(1)}%）</small>`;
+  } else {
+    ntBox.innerHTML = "<b>国家队 ETF 面板当前离线</b><br><small>启动本地 8766 ETF 服务后自动联动汇金宽基 20 日申赎与价格分位</small>";
+  }
+
   const gvd = spreads.growth_vs_dividend_pp;
   const svl = spreads.small_vs_large_pp;
-  const ntFlow = sig?.nt_flow_20d;
-  const ntCls = ntFlow > 0 ? "inflow" : ntFlow < 0 ? "outflow" : "";
-  const spreadCls = gvd > 0 ? "up" : gvd < 0 ? "down" : "";
-
-  $("#ov-kpi-grid").innerHTML = `
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">宏观风偏温度</span>
-      <b class="ov-kpi-val">${tempVal != null ? `${tempVal} / 100` : "--"}</b>
-      <div class="ov-temp-bar"><i style="left:${tempPos}%"></i></div>
-      <small>${esc(macro.regime || "--")} · ${esc(macro.style_hint || "")}</small>
-    </div>
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">全 A 两市成交额</span>
-      <b class="ov-kpi-val">${macro.total_turnover_yi != null ? `${Number(macro.total_turnover_yi).toLocaleString("zh-CN")} 亿` : "--"}</b>
-      <small>同花顺指数实时（沪 + 深）</small>
-    </div>
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">成长 vs 红利剪刀差</span>
-      <b class="ov-kpi-val ${spreadCls}">${fmtSigned(gvd, 2, " pp")}</b>
-      <small>小盘 vs 大盘：${fmtSigned(svl, 2, " pp")} ｜ 科创 vs 300：${fmtSigned(spreads.star_vs_hs300_pp, 2, " pp")}</small>
-    </div>
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">涨跌停情绪（${esc(sent.trade_date || "--")}）</span>
-      <b class="ov-kpi-val">${sent.limit_up_count ?? "--"} 涨 / ${sent.limit_down_count ?? "--"} 跌</b>
-      <small>炸板 ${sent.limit_break_count ?? "--"} 家 ｜ 封板率 ${sent.seal_rate_pct != null ? `${sent.seal_rate_pct}%` : "--"}</small>
-    </div>
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">国家队 20 日净申赎</span>
-      <b class="ov-kpi-val ${ntCls}">${sig ? `${fmtSigned(ntFlow, 1, " 亿")}` : "离线"}</b>
-      <small>${sig ? esc(sig.headline || "").slice(0, 26) : "启动 8766 ETF 面板获取"}</small>
-    </div>
-    <div class="ov-kpi panel">
-      <span class="ov-kpi-label">250 日价格分位</span>
-      <b class="ov-kpi-val">${sig ? `${Number(sig.hs300_pct_250).toFixed(1)}%` : "--"}</b>
-      <small>${sig ? `沪深300｜创 ${Number(sig.cyb_pct_250).toFixed(1)}%｜科 ${Number(sig.kc50_pct_250).toFixed(1)}%` : "暂无分位数据"}</small>
-    </div>
+  $("#ov-sent-metrics").innerHTML = `
+    <div class="ov-mini-metric"><span>全 A 两市成交额</span><b>${macro.total_turnover_yi != null ? `${Number(macro.total_turnover_yi).toLocaleString("zh-CN")} 亿` : "--"}</b><small>同花顺沪+深实时</small></div>
+    <div class="ov-mini-metric"><span>涨跌停 / 封板率</span><b>${sent.limit_up_count ?? "--"}涨/${sent.limit_down_count ?? "--"}跌</b><small>封板率 ${sent.seal_rate_pct != null ? `${sent.seal_rate_pct}%` : "--"} · 炸板 ${sent.limit_break_count ?? "--"}</small></div>
+    <div class="ov-mini-metric"><span>全市场两融余额</span><b>${margin.total_balance_yi != null ? `${Number(margin.total_balance_yi).toLocaleString("zh-CN")} 亿` : "--"}</b><small>单日净买 ${margin.net_buy_yi != null ? fmtSigned(margin.net_buy_yi, 1, " 亿") : "--"}</small></div>
+    <div class="ov-mini-metric"><span>成长 vs 红利</span><b class="${gvd > 0 ? "c-up" : gvd < 0 ? "c-down" : ""}">${fmtSigned(gvd, 2, " pp")}</b><small>小盘vs大盘 ${fmtSigned(svl, 2, " pp")}</small></div>
+    <div class="ov-mini-metric"><span>最高连板高度</span><b>${sent.max_ladder != null ? `${sent.max_ladder} 连板` : "--"}</b><small>科创vs300 ${fmtSigned(spreads.star_vs_hs300_pp, 2, " pp")}</small></div>
+    <div class="ov-mini-metric"><span>同花顺人气前 5</span><b style="font-size:11.5px;">${(sent.hot_stocks || []).slice(0, 3).join(" / ") || "--"}</b><small>${(sent.hot_stocks || []).slice(3, 5).join(" / ") || "热点标的"}</small></div>
   `;
+  renderScoreComponents("#ov-sent-components", ms.components || []);
+
+  // Policy news feed & user briefings inbox
+  renderOverviewNews(bm.policy_news || []);
+  renderOverviewBriefings(ov.briefings || []);
 
   // Synthesis history & latest conclusion
   const synths = ov.syntheses || [];
@@ -520,6 +545,86 @@ function renderOverview() {
 
   // Portfolio watchlist & risk health
   renderOverviewPortfolio(ov.portfolio || {});
+}
+
+function renderScoreComponents(selector, comps) {
+  const el = $(selector);
+  if (!el) return;
+  el.innerHTML = comps.length
+    ? comps.map((c) => `
+        <div class="ov-comp-row">
+          <b>${esc(c.name)}</b>
+          <span>${esc(c.value)}</span>
+          <span class="c-inflow">${Number(c.score).toFixed(0)}分 (${Math.round((c.weight || 0) * 100)}%)</span>
+          <small class="muted">${esc(c.source || "")} · ${esc(c.note || "")}</small>
+        </div>`).join("")
+    : '<p class="muted">暂无可用子项</p>';
+}
+
+function renderOverviewNews(newsList) {
+  $("#ov-news-count").textContent = newsList.length;
+  $("#ov-news-list").innerHTML = newsList.length
+    ? newsList.map((n) => `
+        <div class="ov-news-item">
+          <div class="ov-news-meta">
+            <span><span class="tag">${esc(n.tag || "宏观")}</span>${esc(n.source || "")}</span>
+            <span>${esc(n.time || "")}</span>
+          </div>
+          <div class="ov-news-title">${esc(n.title || "")}</div>
+        </div>`).join("")
+    : '<div class="empty-state"><span>暂无最新政策快讯（可点击刷新或通过右侧投喂箱贴入政策原文）</span></div>';
+}
+
+function renderOverviewBriefings(list) {
+  const box = $("#ov-brief-list");
+  if (!box) return;
+  box.innerHTML = list.length
+    ? list.map((b) => `
+        <div class="ov-brief-item ${b.enabled ? "" : "disabled"}">
+          <div class="ov-brief-top">
+            <div>
+              <label class="check" style="display:inline-flex;margin-right:6px;">
+                <input type="checkbox" data-toggle-brief="${esc(b.id)}" ${b.enabled ? "checked" : ""}>
+                <b>${esc(b.title)}</b>
+              </label>
+              <span class="tag">${esc(b.category)}</span>
+            </div>
+            <div>
+              <small class="muted">${esc(b.source_date || "")} · ${b.char_count || 0}字</small>
+              <button class="link-btn danger" data-del-brief="${esc(b.id)}">删除</button>
+            </div>
+          </div>
+          <div class="ov-brief-excerpt">${esc(String(b.content_text || "").slice(0, 140))}${String(b.content_text || "").length > 140 ? "…" : ""}</div>
+        </div>`).join("")
+    : '<div class="empty-state"><span>还没有投喂外部研报资料</span><span>点击右上角「＋ 投喂研报/资料」上传 PDF/Word 或粘贴摘要，推演时会自动纳入交叉核验。</span></div>';
+
+  $$("#ov-brief-list [data-toggle-brief]").forEach((chk) => {
+    chk.onchange = async () => {
+      try {
+        const res = await api(`/api/briefings/${chk.dataset.toggleBrief}`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled: chk.checked }),
+        });
+        if (state.overview) state.overview.briefings = res.briefings;
+        renderOverviewBriefings(res.briefings);
+        toast(chk.checked ? "已纳入全量推演上下文" : "已暂停纳入推演");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+  $$("#ov-brief-list [data-del-brief]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/briefings/${btn.dataset.delBrief}`, { method:'DELETE' });
+        if (state.overview) state.overview.briefings = res.briefings;
+        renderOverviewBriefings(res.briefings);
+        toast("已删除投喂资料");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
 }
 
 function renderOverviewSynthesis(synth) {
@@ -638,30 +743,54 @@ function renderOverviewPortfolio(portfolio) {
 async function synthesizeOverview() {
   const profileId = $("#ov-profile").value;
   const focus = $("#ov-focus").value.trim();
+  const includePremarket = !!$("#ov-include-premarket")?.checked;
   const btn = $("#ov-synthesize");
-  if (!profileId) return toast("请选择综合研判推理模型", true);
+  const statusEl = $("#ov-run-status");
+  if (!profileId) return toast("请选择推演模型", true);
   btn.disabled = true;
-  btn.textContent = "正在聚合全维度数据并推演…";
+  btn.textContent = "启动全量推演中…";
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.textContent = "正在提交全量推演流水线…";
+  }
   try {
-    const result = await api("/api/overview/synthesize", {
+    const run = await api("/api/overview/full-run", {
       method: "POST",
-      body: JSON.stringify({ profile_id: profileId, focus }),
+      body: JSON.stringify({ profile_id: profileId, focus, include_premarket: includePremarket }),
     });
-    if (state.overview) {
-      state.overview.syntheses = result.syntheses || [];
-      state.overview.latest_synthesis = result.synthesis;
+    const startedAt = Date.now();
+    while (true) {
+      const current = await api(`/api/overview/full-runs/${run.id}`);
+      const elapsed = formatDuration(Math.round((Date.now() - startedAt) / 1000));
+      const label = `${current.stage_label || "执行中"}（已用 ${elapsed}）`;
+      btn.textContent = `${current.step_index}/${current.step_total} 推演中…`;
+      if (statusEl) statusEl.textContent = label;
+      if (current.status === "completed") {
+        await loadOverview(false);
+        if (includePremarket) {
+          state.reports = await api("/api/reports");
+          renderReports();
+          if (current.premarket_report_id) await openReport(Number(current.premarket_report_id));
+        }
+        const warnTxt = (current.warnings || []).length ? `（提示：${current.warnings.join("；")}）` : "";
+        if (statusEl) statusEl.textContent = `全量推演已完成（耗时 ${elapsed}）${warnTxt}`;
+        toast(includePremarket ? "盘前推演与统一综合研判已全部生成" : "统一综合研判已生成并归档");
+        break;
+      }
+      if (current.status === "failed") {
+        throw new Error(current.error_message || "全量推演失败");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
     }
-    const histSel = $("#ov-synth-history");
-    histSel.innerHTML = (result.syntheses || [])
-      .map((s) => `<option value="${esc(s.id)}">${esc(formatReportTime(s.generated_at))} · ${esc(s.model_name || "模型")}</option>`)
-      .join("");
-    renderOverviewSynthesis(result.synthesis);
-    toast("统一综合研判已生成并归档");
   } catch (error) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = `推演未完成：${error.message}`;
+    }
     toast(error.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "✦ 一键综合研判";
+    btn.textContent = "⚡ 一键全量推演";
   }
 }
 
@@ -1541,6 +1670,69 @@ function bindEvents() {
   $("#ov-synthesize").onclick = synthesizeOverview;
   $("#ov-copy-synth").onclick = () => copyMarkdown(state.activeSynthMarkdown, "综合研判");
   $("#ov-jump-etf").onclick = () => switchView("etf");
+  $("#ov-toggle-omo-form").onclick = () => {
+    const f = $("#ov-omo-form");
+    f.hidden = !f.hidden;
+    if (!f.hidden && !$("#omo-date").value) $("#omo-date").value = todayShanghaiDate();
+  };
+  $("#ov-omo-form").onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/overview/omo", {
+        method: "POST",
+        body: JSON.stringify({
+          date: $("#omo-date").value || todayShanghaiDate(),
+          injection_yi: Number($("#omo-inj").value),
+          maturity_yi: Number($("#omo-mat").value),
+          rate_pct: $("#omo-rate").value ? Number($("#omo-rate").value) : null,
+        }),
+      });
+      $("#ov-omo-form").hidden = true;
+      await loadOverview(false);
+      toast("央行逆回购净投放已更新并重算宏观温度");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  $("#ov-toggle-brief-form").onclick = () => {
+    const f = $("#ov-brief-form");
+    f.hidden = !f.hidden;
+    if (!f.hidden && !$("#brief-date").value) $("#brief-date").value = todayShanghaiDate();
+  };
+  $("#ov-brief-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const btn = $("#brief-submit");
+    const file = ($("#brief-file").files || [])[0];
+    const title = $("#brief-title").value.trim();
+    const contentText = $("#brief-content").value.trim();
+    if (!file && !contentText) return toast("请上传研报文件或粘贴正文内容", true);
+    btn.disabled = true;
+    btn.textContent = "保存中…";
+    try {
+      const payload = {
+        title: title || (file ? file.name : "未命名研报资料"),
+        category: $("#brief-category").value,
+        source: $("#brief-source").value.trim() || "手动投喂",
+        source_date: $("#brief-date").value || todayShanghaiDate(),
+        content_text: contentText,
+      };
+      if (file) {
+        payload.filename = file.name;
+        payload.content_base64 = arrayBufferToBase64(await file.arrayBuffer());
+      }
+      const res = await api("/api/briefings", { method: "POST", body: JSON.stringify(payload) });
+      if (state.overview) state.overview.briefings = res.briefings;
+      renderOverviewBriefings(res.briefings);
+      $("#ov-brief-form").reset();
+      $("#ov-brief-form").hidden = true;
+      toast("研报资料已入库并纳入推演上下文");
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "保存并纳入推演";
+    }
+  };
   $("#ov-synth-history").onchange = (event) => {
     const found = (state.overview?.syntheses || []).find((s) => s.id === event.target.value);
     if (found) renderOverviewSynthesis(found);

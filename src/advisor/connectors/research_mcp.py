@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 import requests
@@ -26,41 +27,47 @@ class ResearchMCP:
         body = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             body["id"] = self.sequence
-        try:
-            with requests.post(self.config["url"], json=body, headers=self.headers,
-                               timeout=self.timeout, stream=True, allow_redirects=False) as response:
-                if response.status_code >= 300:
-                    raise MCPError(f"MCP HTTP {response.status_code}")
-                if response.headers.get("Mcp-Session-Id"):
-                    self.headers["Mcp-Session-Id"] = response.headers["Mcp-Session-Id"]
-                if notification:
-                    return {}
-                if "text/event-stream" in response.headers.get("Content-Type", ""):
-                    size = 0
-                    for line in response.iter_lines():
-                        size += len(line)
-                        if size > 8_000_000:
-                            raise MCPError("MCP 响应过大")
-                        if line.startswith(b"data:"):
-                            result = json.loads(line[5:])
-                            if result.get("id") == self.sequence:
-                                break
+        last_exc = None
+        for attempt in range(2):
+            try:
+                with requests.post(self.config["url"], json=body, headers=self.headers,
+                                   timeout=self.timeout, stream=True, allow_redirects=False) as response:
+                    if response.status_code >= 300:
+                        raise MCPError(f"MCP HTTP {response.status_code}")
+                    if response.headers.get("Mcp-Session-Id"):
+                        self.headers["Mcp-Session-Id"] = response.headers["Mcp-Session-Id"]
+                    if notification:
+                        return {}
+                    if "text/event-stream" in response.headers.get("Content-Type", ""):
+                        size = 0
+                        for line in response.iter_lines():
+                            size += len(line)
+                            if size > 8_000_000:
+                                raise MCPError("MCP 响应过大")
+                            if line.startswith(b"data:"):
+                                result = json.loads(line[5:])
+                                if result.get("id") == self.sequence:
+                                    break
+                        else:
+                            raise MCPError("MCP 未返回结果")
                     else:
-                        raise MCPError("MCP 未返回结果")
-                else:
-                    raw = bytearray()
-                    for chunk in response.iter_content(8192):
-                        raw.extend(chunk)
-                        if len(raw) > 8_000_000:
-                            raise MCPError("MCP 响应过大")
-                    result = json.loads(raw)
-                if result.get("error"):
-                    raise MCPError("MCP 服务返回错误")
-                return result.get("result", {})
-        except MCPError:
-            raise
-        except Exception:
-            raise MCPError("MCP 网络或响应解析失败") from None
+                        raw = bytearray()
+                        for chunk in response.iter_content(8192):
+                            raw.extend(chunk)
+                            if len(raw) > 8_000_000:
+                                raise MCPError("MCP 响应过大")
+                        result = json.loads(raw)
+                    if result.get("error"):
+                        raise MCPError("MCP 服务返回错误")
+                    return result.get("result", {})
+            except MCPError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.35)
+                    continue
+        raise MCPError("MCP 网络或响应解析失败") from last_exc
 
     def connect(self):
         if self.ready:

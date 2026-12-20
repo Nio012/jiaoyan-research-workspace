@@ -151,13 +151,59 @@ def test_decision_overview_frontend_assets():
     html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     assert 'data-view="overview"' in html
+    assert 'data-view="reports">盘前推演</button>' in html
     assert 'id="view-overview"' in html
     assert 'id="ov-synthesize"' in html
+    assert 'id="ov-omo-form"' in html
+    assert 'id="ov-brief-form"' in html
     assert 'value="agy_cli"' in html
     assert 'id="ov-cat-form"' in html
     assert 'id="ov-wl-form"' in html
-    assert "/api/overview/synthesize" in js
+    assert "/api/overview/full-run" in js
+    assert "/api/overview/omo" in js
+    assert "/api/briefings" in js
     assert "/api/catalysts" in js
     assert "/api/watchlist" in js
+
+
+def test_pboc_omo_parser_and_briefing_pipeline_crud(tmp_path):
+    from advisor.connectors.fuyao_data_layer import _parse_pboc_omo_text
+    from advisor.web.db import ResearchDatabase
+
+    parsed = _parse_pboc_omo_text(
+        "央行开展1800亿元7天期逆回购操作",
+        "今日有1200亿元逆回购到期，实现净投放600亿元，操作利率维持1.50%。",
+        "2026-12-18",
+    )
+    assert parsed is not None
+    assert parsed["injection_yi"] == 1800.0
+    assert parsed["maturity_yi"] == 1200.0
+    assert parsed["net_injection_yi"] == 600.0
+    assert parsed["rate_pct"] == 1.5
+
+    parsed_drain = _parse_pboc_omo_text(
+        "央行开展500亿元7天期逆回购",
+        "今日有2000亿元逆回购到期，当日实现净回笼1500亿元。",
+        "2026-12-19",
+    )
+    assert parsed_drain is not None
+    assert parsed_drain["net_injection_yi"] == -1500.0
+
+    db = ResearchDatabase(tmp_path / "brief.sqlite3")
+    b = db.save_briefing({
+        "title": "宏观流动性周报",
+        "category": "央行流动性",
+        "content_text": "逆回购净投放托底资金面",
+    })
+    assert b["enabled"] is True
+    toggled = db.toggle_briefing(b["id"], False)
+    assert toggled["enabled"] is False
+    assert db.delete_briefing(b["id"]) is True
+
+    run = db.create_full_pipeline_run(profile_id="agy-local", include_premarket=True)
+    assert run["status"] == "running"
+    assert run["step_total"] == 3
+    updated = db.update_full_pipeline_run(run["id"], status="completed", step_index=3, stage_label="完成")
+    assert updated["status"] == "completed"
 
 

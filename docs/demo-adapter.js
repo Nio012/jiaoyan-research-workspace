@@ -135,10 +135,53 @@
       if (path === "/api/profiles") return jsonResponse(s.profiles);
       if (path === "/api/catalysts") return jsonResponse(s.overview.catalysts);
       if (path === "/api/watchlist") return jsonResponse(s.overview.portfolio.items);
+      if (path === "/api/briefings") return jsonResponse(s.overview.briefings || []);
       return jsonResponse({});
     }
 
-    // Allow harmless in-browser interactive tryout for catalysts, watchlist & ideas (resets on refresh)
+    // Allow harmless in-browser interactive tryout for OMO, briefings, catalysts, watchlist & ideas (resets on refresh)
+    if (path === "/api/overview/omo" && method === "POST") {
+      const inj = Number(body.injection_yi || 0);
+      const mat = Number(body.maturity_yi || 0);
+      const net = Number((inj - mat).toFixed(1));
+      if (!s.overview.macro.broad_macro) s.overview.macro.broad_macro = {};
+      s.overview.macro.broad_macro.pboc_omo = {
+        date: body.date || "2026-12-18",
+        injection_yi: inj,
+        maturity_yi: mat,
+        net_injection_yi: net,
+        rate_pct: body.rate_pct ?? 1.4,
+        source: "静态演示态内存校准（刷新还原）",
+      };
+      return jsonResponse({ ok: true, pboc_omo: s.overview.macro.broad_macro.pboc_omo });
+    }
+    if (path === "/api/briefings" && method === "POST") {
+      if (!Array.isArray(s.overview.briefings)) s.overview.briefings = [];
+      const text = String(body.content_text || (body.filename ? `【静态演示态】已模拟解析文件：${body.filename}` : "")).trim();
+      const item = {
+        id: `demo-brief-${Date.now()}`,
+        title: body.title || body.filename || "自定义研报资料（演示态）",
+        category: body.category || "宏观研报",
+        source: body.source || "演示态投喂",
+        source_date: body.source_date || "2026-12-18",
+        enabled: true,
+        char_count: text.length,
+        content_text: text,
+      };
+      s.overview.briefings.unshift(item);
+      return jsonResponse({ item, briefings: s.overview.briefings }, 201);
+    }
+    const briefMatch = path.match(/^\/api\/briefings\/([\w-]+)$/);
+    if (briefMatch && method === "PUT") {
+      s.overview.briefings = (s.overview.briefings || []).map((b) =>
+        b.id === briefMatch[1] ? { ...b, ...body } : b
+      );
+      return jsonResponse({ briefings: s.overview.briefings });
+    }
+    if (briefMatch && method === "DELETE") {
+      s.overview.briefings = (s.overview.briefings || []).filter((b) => b.id !== briefMatch[1]);
+      return jsonResponse({ deleted: true, briefings: s.overview.briefings });
+    }
     if (path === "/api/catalysts" && method === "POST") {
       const item = {
         id: `demo-cat-${Date.now()}`,

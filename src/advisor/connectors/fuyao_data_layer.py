@@ -1,11 +1,23 @@
-"""Tonghuashun fuyao MCP unified data layer & macro risk-appetite thermometer."""
+"""Unified Dual-Thermometer Data Engine:
+1. Broad Macro & Policy Liquidity Thermometer (PBOC OMO Net Injection, CN/US 10Y Yields, VIX, DXY, USDCNY, Policy News)
+2. A-Share Market Sentiment & Leverage Thermometer (Tonghuashun fuyao Turnover/Limit-Up/Ladder/Hot Stocks + Eastmoney Margin Financing + Rolling Percentile)
+"""
 from __future__ import annotations
 
+import json
+import re
+import shutil
+import subprocess
 import threading
 import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+import requests
 
 from advisor.connectors.research_mcp import MCPError, ResearchMCP, discover
 
@@ -19,6 +31,12 @@ CORE_INDICES: tuple[tuple[str, str, str], ...] = (
     ("000688.SH", "科创50", "硬科技"),
     ("000852.SH", "中证1000", "小盘弹性"),
     ("000015.SH", "上证红利", "红利防御"),
+)
+
+POLICY_KEYWORDS = (
+    "央行", "人民银行", "逆回购", "MLF", "降准", "降息", "LPR", "公开市场",
+    "证监会", "发改委", "财政部", "国务院", "政治局", "国常会", "金融监管",
+    "美联储", "鲍威尔", "美债", "CPI", "PPI", "社融", "PMI", "关税", "汇率",
 )
 
 _CACHE_LOCK = threading.Lock()
@@ -35,15 +53,303 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+def _http_get_text(url: str, *, params: dict[str, Any] | None = None, timeout: float = 6.0, retries: int = 2, bypass_proxy: bool = True) -> str | None:
+    full_url = url
+    if params:
+        sep = "&" if "?" in url else "?"
+        full_url = f"{url}{sep}{urllib.parse.urlencode(params)}"
+
+    curl_bin = shutil.which("curl")
+    for attempt in range(retries):
+        if curl_bin:
+            cmd = [
+                curl_bin, "-fsS", "--max-time", str(int(max(3, timeout))),
+                "-A", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            ]
+            if bypass_proxy:
+                cmd.extend(["--noproxy", "*"])
+            cmd.append(full_url)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2, check=False)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout
+            except Exception:
+                pass
+        try:
+            sess = requests.Session()
+            if bypass_proxy:
+                sess.trust_env = False
+            resp = sess.get(
+                full_url,
+                headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
+                timeout=timeout,
+            )
+            if resp.status_code == 200 and resp.text.strip():
+                return resp.text
+        except Exception:
+            pass
+        if attempt + 1 < retries:
+            time.sleep(0.35 * (attempt + 1))
+    return None
+
+
+def _http_get_json(url: str, *, params: dict[str, Any] | None = None, timeout: float = 6.0, retries: int = 2, bypass_proxy: bool = True) -> Any:
+    text = _http_get_text(url, params=params, timeout=timeout, retries=retries, bypass_proxy=bypass_proxy)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _percentile_score(current: float, history_values: list[float], *, higher_is_warmer: bool = True) -> tuple[float | None, int]:
+    clean = [float(v) for v in history_values if isinstance(v, (int, float))]
+    if len(clean) < 10:
+        return None, len(clean)
+    if higher_is_warmer:
+        rank = sum(1 for v in clean if v <= current)
+    else:
+        rank = sum(1 for v in clean if v >= current)
+    return round(rank / len(clean) * 100.0, 1), len(clean)
+
+
+def _fetch_bond_yields() -> dict[str, Any]:
+    data = _http_get_json(
+        "https://datacenter-web.eastmoney.com/api/data/v1/get",
+        params={
+            "reportName": "RPTA_WEB_TREASURYYIELD",
+            "columns": "SOLAR_DATE,EMM00166466,EMM00166462,EMG00001310",
+            "pageSize": 5,
+            "sortColumns": "SOLAR_DATE",
+            "sortTypes": "-1",
+        },
+        timeout=6.0,
+        retries=2,
+        bypass_proxy=True,
+    )
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    if not rows:
+        return {}
+    latest = rows[0]
+    cn10y = _to_float(latest.get("EMM00166466"))
+    cn2y = _to_float(latest.get("EMM00166462"))
+    us10y = _to_float(latest.get("EMG00001310"))
+    spread_bp = round((cn10y - us10y) * 100, 1) if (cn10y is not None and us10y is not None) else None
+    return {
+        "date": str(latest.get("SOLAR_DATE") or "")[:10],
+        "cn10y": round(cn10y, 4) if cn10y is not None else None,
+        "cn2y": round(cn2y, 4) if cn2y is not None else None,
+        "us10y": round(us10y, 4) if us10y is not None else None,
+        "cn_us_spread_bp": spread_bp,
+        "source": "东方财富中美国债收益率",
+    }
+
+
+def _fetch_global_market_anchors() -> dict[str, Any]:
+    """Fetch VIX, DXY, USDCNY (and US10Y fallback) via Yahoo Finance chart API."""
+    out: dict[str, Any] = {}
+    targets = (
+        ("vix", "%5EVIX", "VIX 恐慌指数"),
+        ("dxy", "DX-Y.NYB", "美元指数 DXY"),
+        ("usdcny", "CNY%3DX", "美元兑人民币"),
+        ("us10y_yf", "%5ETNX", "美国 10Y 美债"),
+    )
+    for key, sym, label in targets:
+        # Try direct first, then default proxy environment if needed
+        payload = _http_get_json(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+            params={"range": "10d", "interval": "1d"},
+            timeout=5.0,
+            retries=2,
+            bypass_proxy=False,
+        )
+        if not payload:
+            payload = _http_get_json(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+                params={"range": "10d", "interval": "1d"},
+                timeout=5.0,
+                retries=1,
+                bypass_proxy=True,
+            )
+        try:
+            res = ((payload or {}).get("chart") or {}).get("result") or []
+            if not res:
+                continue
+            closes = [c for c in (((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if c is not None]
+            if not closes:
+                continue
+            last_v = float(closes[-1])
+            prev_v = float(closes[-2]) if len(closes) > 1 else None
+            chg = round(last_v - prev_v, 3) if prev_v is not None else None
+            out[key] = {"label": label, "value": round(last_v, 3), "change": chg, "source": "Yahoo Finance"}
+        except Exception:
+            continue
+    return out
+
+
+def _fetch_margin_rzrq() -> dict[str, Any]:
+    data = _http_get_json(
+        "https://datacenter-web.eastmoney.com/api/data/v1/get",
+        params={
+            "reportName": "RPTA_RZRQ_LSHJ",
+            "columns": "DIM_DATE,RZYE,RQYE,RZRQYE,RZJME",
+            "pageSize": 5,
+            "sortColumns": "DIM_DATE",
+            "sortTypes": "-1",
+        },
+        timeout=6.0,
+        retries=2,
+        bypass_proxy=True,
+    )
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    if not rows:
+        return {}
+    r0 = rows[0]
+    rzrq_raw = _to_float(r0.get("RZRQYE"))
+    rzjme_raw = _to_float(r0.get("RZJME"))
+    return {
+        "date": str(r0.get("DIM_DATE") or "")[:10],
+        "total_balance_yi": round(rzrq_raw / 1e8, 2) if rzrq_raw is not None else None,
+        "net_buy_yi": round(rzjme_raw / 1e8, 2) if rzjme_raw is not None else None,
+        "source": "东方财富全市场两融",
+    }
+
+
+def _parse_pboc_omo_text(title: str, content: str, date_str: str) -> dict[str, Any] | None:
+    text = re.sub(r"<[^>]+>", "", f"{title} {content}")
+    if "逆回购" not in text:
+        return None
+    # Extract injection (投放/开展...亿元), maturity (到期...亿元), net (净投放/净回笼...亿元)
+    inj_m = re.search(r"(?:开展|进行)[^。；，]{0,20}?(\d+(?:\.\d+)?)\s*亿元[^。；，]{0,12}?逆回购", text)
+    mat_m = re.search(r"(\d+(?:\.\d+)?)\s*亿元[^。；，]{0,12}?逆回购到期", text)
+    net_m = re.search(r"净(投放|回笼)\s*(\d+(?:\.\d+)?)\s*亿元", text)
+    rate_m = re.search(r"利率(?:为|维持在?|下调至?|上调至?)\s*(\d+(?:\.\d+)?)\s*%", text)
+
+    inj = float(inj_m.group(1)) if inj_m else None
+    mat = float(mat_m.group(1)) if mat_m else None
+    net = None
+    if net_m:
+        val = float(net_m.group(2))
+        net = val if net_m.group(1) == "投放" else -val
+    elif inj is not None and mat is not None:
+        net = round(inj - mat, 2)
+    if net is None and inj is None:
+        return None
+    if inj is not None and net is not None and mat is None:
+        mat = round(inj - net, 2)
+    return {
+        "date": str(date_str or "")[:10],
+        "injection_yi": round(inj, 2) if inj is not None else None,
+        "maturity_yi": round(mat, 2) if mat is not None else None,
+        "net_injection_yi": round(net, 2) if net is not None else None,
+        "rate_pct": float(rate_m.group(1)) if rate_m else None,
+        "headline": re.sub(r"<[^>]+>", "", title)[:90],
+        "source": "央行公开市场逆回购公告（东财资讯解析）",
+    }
+
+
+def _fetch_pboc_omo_auto() -> dict[str, Any] | None:
+    raw = _http_get_text(
+        "https://search-api-web.eastmoney.com/search/jsonp",
+        params={
+            "cb": "j",
+            "param": json.dumps({
+                "uid": "",
+                "keyword": "央行 公开市场 逆回购 到期 净投放",
+                "type": ["cmsArticleWebOld"],
+                "client": "web",
+                "clientType": "web",
+                "clientVersion": "curr",
+                "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": "time", "pageIndex": 1, "pageSize": 8, "preTag": "", "postTag": ""}},
+            }, ensure_ascii=False),
+        },
+        timeout=6.0,
+        retries=2,
+        bypass_proxy=True,
+    )
+    if not raw:
+        return None
+    try:
+        j = json.loads(raw[raw.find("(") + 1 : raw.rfind(")")])
+        arts = (j.get("result") or {}).get("cmsArticleWebOld") or []
+        for art in arts:
+            parsed = _parse_pboc_omo_text(
+                str(art.get("title") or ""),
+                str(art.get("content") or ""),
+                str(art.get("date") or ""),
+            )
+            if parsed:
+                return parsed
+    except Exception:
+        return None
+    return None
+
+
+def _fetch_policy_news(project_root: Path | None = None) -> list[dict[str, Any]]:
+    news: list[dict[str, Any]] = []
+    # 1. Eastmoney 7x24 fast news
+    data = _http_get_json(
+        "https://np-listapi.eastmoney.com/comm/web/getFastNewsList",
+        params={"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": "", "pageSize": 35, "req_trace": "1"},
+        timeout=5.0,
+        retries=2,
+        bypass_proxy=True,
+    )
+    for item in ((data or {}).get("data") or {}).get("fastNewsList") or []:
+        title = str(item.get("title") or item.get("summary") or "").strip()
+        if not title:
+            continue
+        if any(k in title for k in POLICY_KEYWORDS):
+            news.append({
+                "time": str(item.get("showTime") or "")[:16],
+                "title": title[:140],
+                "source": "东方财富 7×24 快讯",
+                "tag": "央行/货币" if any(k in title for k in ("央行", "逆回购", "MLF", "降准", "降息", "LPR", "公开市场"))
+                else "监管/政策" if any(k in title for k in ("证监会", "国务院", "发改委", "财政部", "政治局"))
+                else "海外/宏观",
+            })
+
+    # 2. Local processed geopolitical/macro cache fallback
+    if project_root:
+        proc = Path(project_root) / "data_cache" / "processed"
+        files = sorted(proc.glob("geopolitical_events_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if files and len(news) < 6:
+            try:
+                payload = json.loads(files[0].read_text(encoding="utf-8"))
+                items = payload.get("events") or payload.get("items") or payload.get("articles") or []
+                for it in items[:10]:
+                    if not isinstance(it, dict):
+                        continue
+                    t = str(it.get("title") or it.get("headline") or "").strip()
+                    if t:
+                        news.append({
+                            "time": str(it.get("published_at") or it.get("date") or payload.get("date") or "")[:16],
+                            "title": t[:140],
+                            "source": str(it.get("source") or "本地宏观要闻缓存"),
+                            "tag": "地缘/宏观缓存",
+                        })
+            except Exception:
+                pass
+
+    # Deduplicate by title
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for n in news:
+        key = n["title"][:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(n)
+    return deduped[:10]
+
+
 def _latest_trading_date_ms(a_share_client: ResearchMCP) -> tuple[int | None, str]:
     now = datetime.now(SHANGHAI)
     start = (now - timedelta(days=15)).strftime("%Y-%m-%d")
     end = now.strftime("%Y-%m-%d")
     try:
-        res = a_share_client.call(
-            "get_a_share_calendar_trading_days",
-            {"start_date": start, "end_date": end},
-        )
+        res = a_share_client.call("get_a_share_calendar_trading_days", {"start_date": start, "end_date": end})
         items = (res.get("data") or {}).get("item") or (res.get("data") or {}).get("trading_days") or []
         dates: list[str] = []
         for row in items:
@@ -59,7 +365,6 @@ def _latest_trading_date_ms(a_share_client: ResearchMCP) -> tuple[int | None, st
             return int(dt.timestamp() * 1000), latest
     except Exception:
         pass
-    # Fallback: step back to latest weekday
     d = now.replace(hour=0, minute=0, second=0, microsecond=0)
     while d.weekday() >= 5:
         d -= timedelta(days=1)
@@ -76,18 +381,55 @@ def _pool_total(a_share_client: ResearchMCP, tool_name: str, date_ms: int | None
         pag = data.get("pagination") or {}
         if pag.get("total") is not None:
             return int(pag["total"])
-        items = data.get("item") or []
-        return len(items)
+        return len(data.get("item") or [])
     except Exception:
         return None
 
 
-def fetch_macro_thermometer(*, force: bool = False, home=None) -> dict[str, Any]:
-    """Fetch real-time A-share index breadth, turnover, style spread & limit-up sentiment via fuyao MCP."""
+def _extract_max_ladder(a_share_client: ResearchMCP, date_ms: int | None) -> int | None:
+    params: dict[str, Any] = {}
+    if date_ms:
+        params["date_ms"] = date_ms
+    try:
+        res = a_share_client.call("get_a_share_special_data_limit_up_ladder", params)
+        data = res.get("data") or {}
+        items = data.get("item") or data.get("ladder") or []
+        max_board = 0
+        for row in items:
+            if isinstance(row, dict):
+                for key in ("continue_day_cnt", "high_days", "days", "board_count", "level", "cnt"):
+                    val = row.get(key)
+                    if isinstance(val, (int, float)) and int(val) > max_board:
+                        max_board = int(val)
+        return max_board if max_board > 0 else None
+    except Exception:
+        return None
+
+
+def _extract_hot_stocks(a_share_client: ResearchMCP) -> list[str]:
+    try:
+        res = a_share_client.call("get_a_share_special_data_hot_stock_list", {"page": 1, "size": 5})
+        items = (res.get("data") or {}).get("item") or []
+        names = []
+        for row in items[:5]:
+            if isinstance(row, dict):
+                name = row.get("name") or row.get("stock_name") or row.get("thscode")
+                if name:
+                    names.append(str(name))
+        return names
+    except Exception:
+        return []
+
+
+def fetch_macro_thermometer(*, force: bool = False, home=None, db=None, project_root: Path | None = None) -> dict[str, Any]:
+    """Fetch Dual-Thermometer payload (Broad Macro/PBOC OMO/Global + A-Share Sentiment/Leverage)."""
     now_mono = time.monotonic()
     with _CACHE_LOCK:
         if not force and _MACRO_CACHE["data"] is not None and (now_mono - _MACRO_CACHE["ts"]) < _MACRO_TTL_SECONDS:
             return _MACRO_CACHE["data"]
+
+    history_rows = db.list_macro_snapshots(limit=260) if db is not None and hasattr(db, "list_macro_snapshots") else []
+    prev_payload = history_rows[0]["payload"] if history_rows else {}
 
     configs = discover(home=home)
     fetched_at = datetime.now(SHANGHAI).isoformat(timespec="seconds")
@@ -95,9 +437,10 @@ def fetch_macro_thermometer(*, force: bool = False, home=None) -> dict[str, Any]
     gaps: list[str] = []
     sources: list[str] = []
 
+    # --- A. Tonghuashun fuyao indices & sentiment ---
     if "fuyao-a-share-index" in configs:
         try:
-            idx_client = ResearchMCP(configs["fuyao-a-share-index"], timeout=12)
+            idx_client = ResearchMCP(configs["fuyao-a-share-index"], timeout=10)
             codes = ",".join(item[0] for item in CORE_INDICES)
             resp = idx_client.call("get_a_share_index_prices_snapshot", {"thscodes": codes})
             items = {row.get("thscode"): row for row in ((resp.get("data") or {}).get("item") or []) if isinstance(row, dict)}
@@ -115,20 +458,19 @@ def fetch_macro_thermometer(*, force: bool = False, home=None) -> dict[str, Any]
             sources.append("同花顺指数 MCP")
         except (MCPError, Exception) as exc:
             gaps.append(f"同花顺指数快照获取失败：{exc}")
-    else:
-        gaps.append("未发现 fuyao-a-share-index MCP 配置")
+    if not indices_rows and prev_payload.get("indices"):
+        indices_rows = prev_payload["indices"]
+        gaps.append("同花顺指数暂回退至最近成功快照")
 
     by_code = {row["code"]: row for row in indices_rows}
     sh_turn = (by_code.get("000001.SH") or {}).get("turnover_yi")
     sz_turn = (by_code.get("399001.SZ") or {}).get("turnover_yi")
-    total_turnover_yi = round(sh_turn + sz_turn, 2) if (sh_turn is not None and sz_turn is not None) else None
+    total_turnover_yi = round(sh_turn + sz_turn, 2) if (sh_turn is not None and sz_turn is not None) else prev_payload.get("total_turnover_yi")
 
     def _spread(code_a: str, code_b: str) -> float | None:
         a = (by_code.get(code_a) or {}).get("change_pct")
         b = (by_code.get(code_b) or {}).get("change_pct")
-        if a is None or b is None:
-            return None
-        return round(a - b, 2)
+        return round(a - b, 2) if (a is not None and b is not None) else None
 
     growth_vs_dividend = _spread("399006.SZ", "000015.SH")
     small_vs_large = _spread("000852.SH", "000300.SH")
@@ -140,79 +482,236 @@ def fetch_macro_thermometer(*, force: bool = False, home=None) -> dict[str, Any]
         "limit_down_count": None,
         "limit_break_count": None,
         "seal_rate_pct": None,
+        "max_ladder": None,
+        "hot_stocks": [],
     }
     if "fuyao-a-share" in configs:
         try:
-            a_client = ResearchMCP(configs["fuyao-a-share"], timeout=12)
-            # First try today; if empty (weekend / premarket), query latest trading day.
+            a_client = ResearchMCP(configs["fuyao-a-share"], timeout=10)
             lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", None)
             ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", None)
             lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", None)
             trade_date = datetime.now(SHANGHAI).strftime("%Y-%m-%d")
+            date_ms = None
             if (lu or 0) == 0 and (ld or 0) == 0:
                 date_ms, trade_date = _latest_trading_date_ms(a_client)
                 lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", date_ms)
                 ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", date_ms)
                 lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", date_ms)
-            seal_rate = None
-            if lu is not None and lb is not None and (lu + lb) > 0:
-                seal_rate = round(lu / (lu + lb) * 100, 1)
+            seal_rate = round(lu / (lu + lb) * 100, 1) if (lu is not None and lb is not None and (lu + lb) > 0) else None
+            max_ladder = _extract_max_ladder(a_client, date_ms)
+            hot_stocks = _extract_hot_stocks(a_client)
             sentiment = {
                 "trade_date": trade_date,
                 "limit_up_count": lu,
                 "limit_down_count": ld,
                 "limit_break_count": lb,
                 "seal_rate_pct": seal_rate,
+                "max_ladder": max_ladder,
+                "hot_stocks": hot_stocks,
             }
             sources.append("同花顺 A股 MCP")
         except Exception as exc:
-            gaps.append(f"涨跌停情绪池获取失败：{exc}")
-    else:
-        gaps.append("未发现 fuyao-a-share MCP 配置")
+            gaps.append(f"同花顺涨跌停情绪池获取失败：{exc}")
+    if sentiment["limit_up_count"] is None and isinstance(prev_payload.get("sentiment"), dict):
+        sentiment = {**sentiment, **prev_payload["sentiment"]}
 
-    # Compute transparent 0-100 risk-appetite temperature from available real metrics
-    score_parts: list[float] = []
+    # --- B. Broad Macro (parallelized for low latency): CN/US Bonds, VIX/DXY/CNY, PBOC OMO, Margin, Policy News ---
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_bonds = pool.submit(_fetch_bond_yields)
+        f_global = pool.submit(_fetch_global_market_anchors)
+        f_margin = pool.submit(_fetch_margin_rzrq)
+        f_omo = pool.submit(_fetch_pboc_omo_auto)
+        f_news = pool.submit(_fetch_policy_news, project_root)
+        bonds = f_bonds.result()
+        global_anchors = f_global.result()
+        margin = f_margin.result()
+        pboc_omo = f_omo.result()
+        policy_news = f_news.result()
+
+    if not bonds and isinstance((prev_payload.get("broad_macro") or {}).get("bonds"), dict):
+        bonds = {**(prev_payload["broad_macro"]["bonds"]), "cached_fallback": True}
+    elif bonds:
+        sources.append("东方财富中美国债")
+
+    prev_global = (prev_payload.get("broad_macro") or {}).get("global_anchors") or {}
+    for k in ("vix", "dxy", "usdcny", "us10y_yf"):
+        if k not in global_anchors and k in prev_global:
+            global_anchors[k] = {**prev_global[k], "cached_fallback": True}
+    if global_anchors:
+        sources.append("海外定价锚 (VIX/DXY/CNY)")
+
+    # Cross-fill US10Y if bond API missed it
+    if bonds.get("us10y") is None and (global_anchors.get("us10y_yf") or {}).get("value") is not None:
+        bonds["us10y"] = global_anchors["us10y_yf"]["value"]
+        if bonds.get("cn10y") is not None:
+            bonds["cn_us_spread_bp"] = round((bonds["cn10y"] - bonds["us10y"]) * 100, 1)
+
+    if not margin and isinstance((prev_payload.get("market_sentiment") or {}).get("margin"), dict):
+        margin = {**(prev_payload["market_sentiment"]["margin"]), "cached_fallback": True}
+    elif margin:
+        sources.append("东方财富两融")
+
+    # PBOC OMO Reverse Repo Net Injection (manual override / auto parsed / cached)
+    manual_omo = None
+    if db is not None and hasattr(db, "get_setting"):
+        raw_manual = db.get_setting("pboc_omo_latest", "")
+        if raw_manual:
+            try:
+                manual_omo = json.loads(raw_manual)
+            except json.JSONDecodeError:
+                manual_omo = None
+    if manual_omo and (not pboc_omo or str(manual_omo.get("date") or "") >= str(pboc_omo.get("date") or "")):
+        pboc_omo = manual_omo
+    if not pboc_omo and isinstance((prev_payload.get("broad_macro") or {}).get("pboc_omo"), dict):
+        pboc_omo = {**(prev_payload["broad_macro"]["pboc_omo"]), "cached_fallback": True}
+    if not pboc_omo:
+        pboc_omo = {
+            "date": "",
+            "injection_yi": None,
+            "maturity_yi": None,
+            "net_injection_yi": None,
+            "rate_pct": None,
+            "headline": "当日央行公开市场逆回购净投放暂未抓到，可在卡片点击「校准 OMO 净投放」手动补录",
+            "source": "待采集/待校准",
+        }
+        gaps.append("央行公开市场逆回购（OMO）当日净投放未抓到，支持页面一键校准")
+    else:
+        sources.append("央行 OMO 逆回购")
+
+    if not policy_news and (prev_payload.get("broad_macro") or {}).get("policy_news"):
+        policy_news = prev_payload["broad_macro"]["policy_news"]
+
+    # --- C. Transparent Scoring: Thermometer 1 (Broad Macro & Liquidity) ---
+    macro_components: list[dict[str, Any]] = []
+    macro_weighted_sum = 0.0
+    macro_weight_total = 0.0
+
+    def _add_macro_comp(name: str, display: str, score: float, weight: float, source: str, note: str) -> None:
+        nonlocal macro_weighted_sum, macro_weight_total
+        s_clamped = round(max(5.0, min(95.0, score)), 1)
+        macro_components.append({"name": name, "value": display, "score": s_clamped, "weight": weight, "source": source, "note": note})
+        macro_weighted_sum += s_clamped * weight
+        macro_weight_total += weight
+
+    net_omo = _to_float(pboc_omo.get("net_injection_yi"))
+    if net_omo is not None:
+        # +5000亿 -> 85分，0 -> 55分，-5000亿 -> 25分
+        omo_score = 55.0 + (net_omo / 5000.0) * 30.0
+        _add_macro_comp(
+            "央行逆回购净投放",
+            f"{'+' if net_omo > 0 else ''}{net_omo:.0f} 亿",
+            omo_score, 0.25, pboc_omo.get("source") or "央行 OMO",
+            f"投放 {pboc_omo.get('injection_yi') if pboc_omo.get('injection_yi') is not None else '--'} 亿 / 到期 {pboc_omo.get('maturity_yi') if pboc_omo.get('maturity_yi') is not None else '--'} 亿",
+        )
+
+    cn10y = _to_float(bonds.get("cn10y"))
+    if cn10y is not None:
+        # 国内利率越低，流动性越偏宽松（1.5% -> ~75分，2.5% -> ~50分，3.5% -> ~25分）
+        cn_score = 50.0 + (2.5 - cn10y) * 25.0
+        _add_macro_comp("中国 10Y 国债收益率", f"{cn10y:.2f}%", cn_score, 0.20, bonds.get("source") or "中债", "利率偏低代表国内货币环境偏宽松")
+
+    us10y = _to_float(bonds.get("us10y"))
+    if us10y is not None:
+        # 美债越高，对全球风险资产估值压制越强（3.5% -> 75分，4.3% -> 55分，5.0% -> 32分）
+        us_score = 65.0 - (us10y - 3.8) * 25.0
+        _add_macro_comp("美国 10Y 美债收益率", f"{us10y:.2f}%", us_score, 0.20, "中美国债/Yahoo", "全球无风险估值锚，高位压制成长股折现率")
+
+    vix_val = _to_float((global_anchors.get("vix") or {}).get("value"))
+    if vix_val is not None:
+        # VIX 12 -> 80分，18 -> 60分，25 -> 35分，35+ -> 15分
+        vix_score = 82.0 - (vix_val - 12.0) * 2.7
+        _add_macro_comp("VIX 恐慌指数", f"{vix_val:.2f}", vix_score, 0.20, "CBOE / Yahoo", "<15 乐观，15–20 正常，>25 海外恐慌")
+
+    cny_val = _to_float((global_anchors.get("usdcny") or {}).get("value"))
+    if cny_val is not None:
+        # 汇率升值（数值变小）利好外资回流（6.7 -> 75分，7.1 -> 55分，7.35 -> 35分）
+        cny_score = 55.0 + (7.10 - cny_val) * 60.0
+        _add_macro_comp("美元兑人民币", f"{cny_val:.3f}", cny_score, 0.15, "Yahoo Finance", "人民币企稳升值利好北向与港股流动性")
+
+    broad_macro_score = round(macro_weighted_sum / macro_weight_total, 1) if macro_weight_total > 0 else None
+    if broad_macro_score is None:
+        macro_regime = "数据不足"
+    elif broad_macro_score >= 68:
+        macro_regime = "宏观流动性偏宽松"
+    elif broad_macro_score >= 52:
+        macro_regime = "宏观中性偏暖（外紧内松）" if (us10y and us10y >= 4.5 and cn10y and cn10y <= 2.0) else "宏观中性平衡"
+    elif broad_macro_score >= 38:
+        macro_regime = "宏观偏紧 · 估值承压"
+    else:
+        macro_regime = "外部恐慌 / 流动性收紧警示"
+
+    # --- D. Transparent Scoring: Thermometer 2 (A-Share Market Sentiment, THS/EM style) ---
+    sent_components: list[dict[str, Any]] = []
+    sent_weighted_sum = 0.0
+    sent_weight_total = 0.0
+    hist_turnovers = [_to_float(r["payload"].get("total_turnover_yi")) for r in history_rows]
+    hist_seals = [_to_float((r["payload"].get("sentiment") or {}).get("seal_rate_pct")) for r in history_rows]
+
+    def _add_sent_comp(name: str, display: str, score: float, weight: float, source: str, note: str) -> None:
+        nonlocal sent_weighted_sum, sent_weight_total
+        s_clamped = round(max(5.0, min(95.0, score)), 1)
+        sent_components.append({"name": name, "value": display, "score": s_clamped, "weight": weight, "source": source, "note": note})
+        sent_weighted_sum += s_clamped * weight
+        sent_weight_total += weight
+
     if total_turnover_yi is not None:
-        # 6000亿 -> 25分，12000亿 -> 55分，20000亿+ -> 85分
-        vol_score = max(15.0, min(92.0, 20.0 + (total_turnover_yi - 6000.0) / 14000.0 * 65.0))
-        score_parts.append(vol_score)
-    hs300_chg = (by_code.get("000300.SH") or {}).get("change_pct")
-    if hs300_chg is not None:
-        score_parts.append(max(10.0, min(90.0, 50.0 + hs300_chg * 14.0)))
-    if sentiment["limit_up_count"] is not None and sentiment["limit_down_count"] is not None:
-        lu_n = sentiment["limit_up_count"]
-        ld_n = sentiment["limit_down_count"]
-        breadth_ratio = lu_n / max(1, lu_n + ld_n)
-        score_parts.append(max(10.0, min(95.0, breadth_ratio * 100.0)))
-    if sentiment["seal_rate_pct"] is not None:
-        score_parts.append(max(10.0, min(95.0, float(sentiment["seal_rate_pct"]))))
+        pct_s, n_days = _percentile_score(total_turnover_yi, [v for v in hist_turnovers if v is not None])
+        vol_score = pct_s if pct_s is not None else max(15.0, min(92.0, 20.0 + (total_turnover_yi - 6000.0) / 14000.0 * 65.0))
+        note = f"历史 {n_days} 日滚动分位" if pct_s is not None else f"基准映射（历史已累积 {n_days} 天，满 10 天自动切滚动分位）"
+        _add_sent_comp("全 A 两市成交额", f"{total_turnover_yi:,.0f} 亿", vol_score, 0.25, "同花顺指数 MCP", note)
 
-    temperature = round(sum(score_parts) / len(score_parts), 1) if score_parts else None
-    if temperature is None:
-        regime = "数据不足"
-        style_hint = "等待同花顺实时行情连接"
-    elif temperature < 35:
-        regime = "冰点防御"
-        style_hint = "偏红利防御 / 左侧等待国家队脉冲共振"
-    elif temperature < 50:
-        regime = "偏谨慎震荡"
-        style_hint = "均衡配置 · 严控追高"
-    elif temperature < 68:
-        regime = "温和偏暖"
+    if sentiment["limit_up_count"] is not None and sentiment["limit_down_count"] is not None:
+        lu_n, ld_n = sentiment["limit_up_count"], sentiment["limit_down_count"]
+        ratio_score = lu_n / max(1, lu_n + ld_n) * 100.0
+        _add_sent_comp("涨跌停广度比", f"{lu_n} 涨 / {ld_n} 跌", ratio_score, 0.25, "同花顺 A股 MCP", "涨停占涨跌停总数比例，反映短线赚钱效应")
+
+    if sentiment["seal_rate_pct"] is not None:
+        pct_seal, n_days = _percentile_score(sentiment["seal_rate_pct"], [v for v in hist_seals if v is not None])
+        seal_score = pct_seal if pct_seal is not None else float(sentiment["seal_rate_pct"])
+        _add_sent_comp("涨停封板率", f"{sentiment['seal_rate_pct']}%", seal_score, 0.20, "同花顺 A股 MCP", f"炸板 {sentiment.get('limit_break_count') or 0} 家")
+
+    if sentiment.get("max_ladder") is not None:
+        lad = int(sentiment["max_ladder"])
+        lad_score = min(95.0, max(15.0, lad * 13.0))
+        _add_sent_comp("最高连板高度", f"{lad} 连板", lad_score, 0.15, "同花顺连板天梯", "反映活跃资金接力高度与风险偏好")
+
+    rz_net = _to_float(margin.get("net_buy_yi"))
+    if rz_net is not None:
+        rz_score = 50.0 + (rz_net / 120.0) * 35.0
+        _add_sent_comp("单日融资净买入", f"{'+' if rz_net > 0 else ''}{rz_net:.1f} 亿", rz_score, 0.15, "东方财富两融", f"两融总余额 {margin.get('total_balance_yi') or '--'} 亿")
+
+    hs300_chg = (by_code.get("000300.SH") or {}).get("change_pct")
+    if hs300_chg is not None and not sent_components:
+        _add_sent_comp("沪深300涨跌", f"{hs300_chg:+.2f}%", 50.0 + hs300_chg * 14.0, 1.0, "同花顺指数 MCP", "基础兜底指标")
+
+    sentiment_score = round(sent_weighted_sum / sent_weight_total, 1) if sent_weight_total > 0 else None
+    if sentiment_score is None:
+        sent_regime = "数据不足"
+        style_hint = "等待市场情绪数据连接"
+    elif sentiment_score < 25:
+        sent_regime = "情绪冰点区"
+        style_hint = "逆向左侧性价比高 · 严控杀跌"
+    elif sentiment_score < 45:
+        sent_regime = "偏冷谨慎"
+        style_hint = "红利防御与低位优质股占优"
+    elif sentiment_score < 68:
+        sent_regime = "温和偏暖"
         style_hint = "景气主线结构性进攻"
-    elif temperature < 82:
-        regime = "高风险偏好"
-        style_hint = "成长与弹性占优 · 注意拥挤度"
+    elif sentiment_score < 82:
+        sent_regime = "情绪高涨"
+        style_hint = "成长与弹性活跃 · 警惕追高拥挤"
     else:
-        regime = "情绪过热警示"
-        style_hint = "防范短期回撤与风格切换"
+        sent_regime = "情绪过热警示"
+        style_hint = "防范短期高位分歧与获利回吐"
 
     result = {
         "fetched_at": fetched_at,
-        "sources": sources,
-        "status": "loaded" if indices_rows else "partial",
-        "temperature": temperature,
-        "regime": regime,
+        "sources": list(dict.fromkeys(sources)),
+        "status": "loaded" if (indices_rows or bonds) else "partial",
+        # Legacy top-level fields preserved for compatibility (now represent A-share sentiment)
+        "temperature": sentiment_score,
+        "regime": sent_regime,
         "style_hint": style_hint,
         "total_turnover_yi": total_turnover_yi,
         "style_spreads": {
@@ -222,8 +721,34 @@ def fetch_macro_thermometer(*, force: bool = False, home=None) -> dict[str, Any]
         },
         "sentiment": sentiment,
         "indices": indices_rows,
+        # New Dual-Thermometer structured sections
+        "broad_macro": {
+            "score": broad_macro_score,
+            "regime": macro_regime,
+            "pboc_omo": pboc_omo,
+            "bonds": bonds,
+            "global_anchors": global_anchors,
+            "policy_news": policy_news,
+            "components": macro_components,
+        },
+        "market_sentiment": {
+            "score": sentiment_score,
+            "regime": sent_regime,
+            "style_hint": style_hint,
+            "history_days": len(history_rows),
+            "margin": margin,
+            "sentiment": sentiment,
+            "components": sent_components,
+        },
         "data_gaps": gaps,
     }
+
+    if db is not None and hasattr(db, "save_macro_snapshot") and (indices_rows or bonds):
+        try:
+            db.save_macro_snapshot(datetime.now(SHANGHAI).date().isoformat(), result)
+        except Exception:
+            pass
+
     with _CACHE_LOCK:
         _MACRO_CACHE["ts"] = now_mono
         _MACRO_CACHE["data"] = result
