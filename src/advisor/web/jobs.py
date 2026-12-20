@@ -13,12 +13,14 @@ from advisor.analysis.eastmoney_rotation import load_mapping, parse_industry_tab
 from advisor.connectors.eastmoney_connector import EastmoneyConnector
 from advisor.connectors.free_market_data import (
     fetch_free_55_industry_rotation,
+    fetch_free_a_share_indexes,
     fetch_free_geopolitical_news,
     fetch_free_overseas_mapping,
     is_valid_eastmoney_api_response,
 )
 from advisor.web.data_freshness import (
     SHANGHAI,
+    batch_fetched_at,
     batch_file_is_current,
     batch_file_reusable,
     normalize_refresh_mode,
@@ -126,13 +128,20 @@ class DataJobManager:
         return job
 
     def _run_free_fallback(self, job_type: str, run_at: datetime) -> tuple[int, list[str]]:
-        """Populate processed files via zero-quota multi-channel endpoints when paid Eastmoney quota is unavailable."""
+        """Populate processed files via zero-quota multi-channel endpoints (honestly counts each succeeded target)."""
         proc = self.root / "data_cache" / "processed"
         proc.mkdir(parents=True, exist_ok=True)
         today_str = run_at.date().isoformat()
         completed = 0
         errors: list[str] = []
-        targets = ["industry", "overseas", "geopolitics"] if job_type == "premarket" else [job_type]
+        targets = ["indexes", "industry", "overseas", "geopolitics"] if job_type == "premarket" else [job_type]
+        if "indexes" in targets:
+            idx = fetch_free_a_share_indexes(now=run_at)
+            if idx.get("indexes"):
+                self._write_atomic(proc / f"eastmoney_indexes_{today_str}.json", idx)
+                completed += 1
+            else:
+                errors.append("零积分 A 股六大指数未获取到数据")
         if "industry" in targets:
             ind = fetch_free_55_industry_rotation(self.root, now=run_at)
             if ind.get("ranking"):
@@ -154,8 +163,6 @@ class DataJobManager:
                 completed += 1
             else:
                 errors.append("零积分国际要闻未获取到数据")
-        if job_type == "premarket":
-            completed += 1
         return completed, errors
 
     @staticmethod
@@ -182,7 +189,7 @@ class DataJobManager:
         mode = normalize_refresh_mode(refresh_mode, force=force)
         self.db.update_job(job_id, status="running", message="任务已启动")
         try:
-            if not api_key and job_type in {"industry", "overseas", "geopolitics"}:
+            if not api_key and job_type in {"indexes", "industry", "overseas", "geopolitics"}:
                 self.db.update_job(job_id, message="未配置东财妙想 Key，自动启用零积分多通道更新…")
                 done, fb_errors = self._run_free_fallback(job_type, run_at)
                 status = "completed" if not fb_errors else "completed_with_errors"
@@ -226,12 +233,13 @@ class DataJobManager:
                 if batch < total - 1:
                     time.sleep(1.0)
             if not switched_free:
+                min_ts = run_at if mode == "force_all" else None
                 if job_type == "industry":
-                    self._aggregate_industry(now=run_at, refresh_mode=mode)
+                    self._aggregate_industry(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
                 elif job_type == "overseas":
-                    self._aggregate_overseas(now=run_at, refresh_mode=mode)
+                    self._aggregate_overseas(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
                 elif job_type == "indexes":
-                    self._aggregate_indexes(now=run_at, refresh_mode=mode)
+                    self._aggregate_indexes(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
                 elif job_type == "geopolitics":
                     self._aggregate_geopolitics(now=run_at, refresh_mode=mode)
             status = "completed" if not errors else "completed_with_errors"
@@ -304,9 +312,10 @@ class DataJobManager:
                 if did_fetch and completed < len(stages):
                     time.sleep(1.0)
             if not switched_free:
-                self._aggregate_indexes(now=run_at, refresh_mode=mode)
-                self._aggregate_industry(now=run_at, refresh_mode=mode)
-                self._aggregate_overseas(now=run_at, refresh_mode=mode)
+                min_ts = run_at if mode == "force_all" else None
+                self._aggregate_indexes(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
+                self._aggregate_industry(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
+                self._aggregate_overseas(now=run_at, refresh_mode=mode, min_fetched_at=min_ts)
                 self._aggregate_geopolitics(now=run_at, refresh_mode=mode)
             status = "completed" if not errors else "completed_with_errors"
             msg = (
@@ -407,18 +416,46 @@ class DataJobManager:
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(path)
 
-    def _aggregate_industry(self, now: datetime | None = None, refresh_mode: str | None = None) -> None:
+    @staticmethod
+    def _batch_eligible_for_aggregate(
+        path: Path,
+        job_type: str,
+        generated_for: datetime,
+        *,
+        refresh_mode: str | None = None,
+        min_fetched_at: datetime | None = None,
+    ) -> bool:
+        """Preserve force_all semantics during aggregation instead of silently downgrading to smart."""
+        if refresh_mode == "force_all":
+            if not path.exists():
+                return False
+            fetched = batch_fetched_at(path)
+            if fetched is None:
+                return False
+            if min_fetched_at is not None:
+                return fetched.astimezone(SHANGHAI) >= min_fetched_at.astimezone(SHANGHAI)
+            return batch_file_is_current(path, job_type, generated_for)
+        if refresh_mode is not None:
+            ok, _ = batch_file_reusable(path, job_type, generated_for, refresh_mode=refresh_mode)
+            return ok
+        return batch_file_is_current(path, job_type, generated_for)
+
+    def _aggregate_industry(
+        self,
+        now: datetime | None = None,
+        refresh_mode: str | None = None,
+        *,
+        min_fetched_at: datetime | None = None,
+    ) -> None:
         generated_for = shanghai_now(now)
         source_window = window_start("industry", generated_for)
         mapping = load_mapping(self.root / "config" / "eastmoney_industry_mapping.yaml")
         found = {}
         fresh_batch_count = 0
         for path in sorted((self.root / "data_cache" / "raw" / "eastmoney_rotation_batches").glob("batch_*.json")):
-            if refresh_mode is not None:
-                ok, _ = batch_file_reusable(path, "industry", generated_for, refresh_mode="news_only" if refresh_mode == "news_only" else "smart")
-            else:
-                ok = batch_file_is_current(path, "industry", generated_for)
-            if not ok:
+            if not self._batch_eligible_for_aggregate(
+                path, "industry", generated_for, refresh_mode=refresh_mode, min_fetched_at=min_fetched_at
+            ):
                 continue
             fresh_batch_count += 1
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -445,6 +482,7 @@ class DataJobManager:
         result = {
             "date": generated_for.date().isoformat(),
             "data_as_of": next((x["dates"][0] for x in rows if x["dates"]), None),
+            "formula_version": "rotation_v2_unified",
             "coverage": len(rows) / len(mapping),
             "ranking": rows,
             "missing": missing,
@@ -455,16 +493,20 @@ class DataJobManager:
         }
         output.parent.mkdir(parents=True, exist_ok=True); self._write_atomic(output, result)
 
-    def _aggregate_indexes(self, now: datetime | None = None, refresh_mode: str | None = None) -> None:
+    def _aggregate_indexes(
+        self,
+        now: datetime | None = None,
+        refresh_mode: str | None = None,
+        *,
+        min_fetched_at: datetime | None = None,
+    ) -> None:
         generated_for = shanghai_now(now)
         source_window = window_start("indexes", generated_for)
         path = self._batch_path("indexes", 0)
         indexes = []
         if path.exists():
-            ok = (
-                batch_file_reusable(path, "indexes", generated_for, refresh_mode="news_only" if refresh_mode == "news_only" else "smart")[0]
-                if refresh_mode is not None
-                else batch_file_is_current(path, "indexes", generated_for)
+            ok = self._batch_eligible_for_aggregate(
+                path, "indexes", generated_for, refresh_mode=refresh_mode, min_fetched_at=min_fetched_at
             )
             if ok:
                 payload = json.loads(path.read_text(encoding="utf-8"))
@@ -491,17 +533,21 @@ class DataJobManager:
         }
         output.parent.mkdir(parents=True, exist_ok=True); self._write_atomic(output, result)
 
-    def _aggregate_overseas(self, now: datetime | None = None, refresh_mode: str | None = None) -> None:
+    def _aggregate_overseas(
+        self,
+        now: datetime | None = None,
+        refresh_mode: str | None = None,
+        *,
+        min_fetched_at: datetime | None = None,
+    ) -> None:
         generated_for = shanghai_now(now)
         source_window = window_start("overseas", generated_for)
         items, requested_total = [], 0
         fresh_batch_count = 0
         for path in sorted((self.root / "data_cache" / "raw" / "eastmoney_overseas_batches").glob("batch_*.json")):
-            if refresh_mode is not None:
-                ok, _ = batch_file_reusable(path, "overseas", generated_for, refresh_mode="news_only" if refresh_mode == "news_only" else "smart")
-            else:
-                ok = batch_file_is_current(path, "overseas", generated_for)
-            if not ok:
+            if not self._batch_eligible_for_aggregate(
+                path, "overseas", generated_for, refresh_mode=refresh_mode, min_fetched_at=min_fetched_at
+            ):
                 continue
             fresh_batch_count += 1
             payload = json.loads(path.read_text(encoding="utf-8")); requested_total += len(payload.get("requested") or [])

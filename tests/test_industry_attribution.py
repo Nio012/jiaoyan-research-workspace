@@ -170,7 +170,7 @@ def test_frontend_wires_industry_and_attribution_pages():
     assert 'data-view="industry"' in html
     assert 'id="view-industry"' in html
     assert 'id="generate-industry-report"' in html
-    assert "/api/industry/reports/generate" in script
+    assert "/api/research-runs" in script
     assert "/api/industry/reports" in script
     assert 'data-view="attribution"' in html
     assert 'id="view-attribution"' in html

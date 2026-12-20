@@ -1149,18 +1149,56 @@ class ResearchDatabase:
             cur = conn.execute("DELETE FROM research_briefings WHERE id=?", (briefing_id,))
         return cur.rowcount == 1
 
-    def create_full_pipeline_run(self, *, profile_id: str, include_premarket: bool = True) -> dict[str, Any]:
+    def create_full_pipeline_run(
+        self,
+        *,
+        profile_id: str,
+        include_premarket: bool = False,
+        step_total: int = 3,
+    ) -> dict[str, Any]:
         rid = uuid.uuid4().hex[:12]
         now = utc_now()
-        step_total = 3 if include_premarket else 2
         with self.connection() as conn:
             conn.execute(
                 """INSERT INTO full_pipeline_runs
                    (id,status,step_index,step_total,stage_label,profile_id,include_premarket,created_at,updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (rid, "running", 0, step_total, "准备启动全量推演…", profile_id, int(bool(include_premarket)), now, now),
+                (rid, "running", 0, int(step_total), "准备启动全量推演…", profile_id, int(bool(include_premarket)), now, now),
             )
         return self.get_full_pipeline_run(rid) or {}
+
+    def list_full_pipeline_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM full_pipeline_runs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            res = dict(row)
+            res["include_premarket"] = bool(res.get("include_premarket"))
+            res["warnings"] = _json_loads(res.pop("warnings_json", "[]"), [])
+            out.append(res)
+        return out
+
+    def recover_stale_full_pipeline_runs(self) -> int:
+        now = utc_now()
+        with self.connection() as conn:
+            cur = conn.execute(
+                """UPDATE full_pipeline_runs
+                   SET status='failed', stage_label='服务重启前推演被中断，请重新发起',
+                       error_message='服务重启前任务未完成，已自动清理恢复',
+                       finished_at=?, updated_at=?
+                   WHERE status IN ('queued','running')""",
+                (now, now),
+            )
+        return int(cur.rowcount or 0)
+
+    def prune_prompt_logs(self, retention_days: int = 30) -> int:
+        cutoff = (datetime.now(UTC) - timedelta(days=max(1, int(retention_days)))).isoformat(timespec="seconds")
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM prompt_logs WHERE created_at < ?", (cutoff,))
+        return int(cur.rowcount or 0)
 
     def update_full_pipeline_run(self, run_id: str, **values: Any) -> dict[str, Any]:
         allowed = {"status", "step_index", "step_total", "stage_label", "premarket_report_id", "synthesis_id", "warnings_json", "error_message", "finished_at"}

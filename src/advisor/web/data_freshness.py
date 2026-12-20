@@ -180,12 +180,85 @@ def _parse_date(value: Any) -> date | None:
         return None
 
 
+def is_stale_reuse_reason(reason: str) -> bool:
+    """Return True when a cache reuse decision is explicitly flagged as stale (must be discounted/annotated)."""
+    text = str(reason or "")
+    return "陈旧" in text or "stale" in text.lower()
+
+
+def expected_tier2_date(kind: str, now: datetime | str | None = None) -> date:
+    """Compute the expected latest disclosure date for a Tier 2 daily-release dataset."""
+    current = shanghai_now(now)
+    today = current.date()
+    t = current.timetz().replace(tzinfo=None)
+    is_trading = is_cn_trading_day(today)
+    prev_day = previous_cn_trading_day(today)
+
+    if kind == "pboc_omo":
+        if is_trading and t >= time(9, 20):
+            return today
+        return latest_cn_closed_trading_day(current) if not is_trading else prev_day
+    if kind == "margin":
+        return prev_day if is_trading else latest_cn_closed_trading_day(current)
+    if kind == "bonds":
+        if is_trading and t >= time(17, 30):
+            return today
+        return latest_cn_closed_trading_day(current) if not is_trading else prev_day
+    if kind == "etf":
+        if is_trading and t >= time(18, 30):
+            return today
+        return latest_cn_closed_trading_day(current) if not is_trading else prev_day
+    return latest_cn_closed_trading_day(current)
+
+
+def validate_fresh_tier2_date(
+    data_date: str | None,
+    kind: str,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Validate newly fetched Tier 2 data against its expected release window.
+
+    Prevents stale upstream responses (e.g. yesterday's OMO/bonds/margin/ETF) from
+    silently scoring at full weight as if they were current.
+    """
+    expected = expected_tier2_date(kind, now)
+    parsed = _parse_date(data_date)
+    if parsed is None:
+        return {
+            "fresh": False,
+            "stale": True,
+            "expected_date": expected.isoformat(),
+            "actual_date": "",
+            "lag_days": None,
+            "reason": f"新拉数据缺少有效日期（目标 ≥ {expected.isoformat()}）",
+        }
+    lag_days = (expected - parsed).days
+    if parsed >= expected:
+        return {
+            "fresh": True,
+            "stale": False,
+            "expected_date": expected.isoformat(),
+            "actual_date": parsed.isoformat(),
+            "lag_days": 0,
+            "reason": f"数据日期达标（{parsed.isoformat()}）",
+        }
+    return {
+        "fresh": False,
+        "stale": True,
+        "expected_date": expected.isoformat(),
+        "actual_date": parsed.isoformat(),
+        "lag_days": lag_days,
+        "reason": f"新拉数据滞后（实际 {parsed.isoformat()} < 目标 {expected.isoformat()}，已标陈旧并降权）",
+    }
+
+
 def can_reuse_tier1_a_share(
     fetched_at: datetime | str | None,
     now: datetime | str | None = None,
     *,
     refresh_mode: str = "smart",
     intraday_ttl_seconds: int = 240,
+    news_only_max_age_hours: float = 24.0,
 ) -> tuple[bool, str]:
     """Tier 1 (A-share quotes, indices, 55-industry rotation, limit-up sentiment)."""
     mode = normalize_refresh_mode(refresh_mode)
@@ -194,15 +267,22 @@ def can_reuse_tier1_a_share(
     fetched = _parse_timestamp(fetched_at)
     if fetched is None:
         return False, "尚无有效缓存"
-    if mode == "news_only":
-        return True, f"极速模式复用缓存（{fetched.strftime('%m-%d %H:%M')}）"
 
     current = shanghai_now(now)
     phase_info = a_share_market_phase(current)
     phase = phase_info["phase"]
+    cutoff = latest_cn_close_cutoff(current)
+
+    if mode == "news_only":
+        max_h = 72.0 if phase == "holiday_or_weekend" else news_only_max_age_hours
+        age_hours = (current - fetched).total_seconds() / 3600.0
+        if age_hours > max_h:
+            return False, f"极速模式缓存超期（已陈旧 {age_hours:.1f}h > {int(max_h)}h 上限），强制补拉"
+        if fetched < cutoff and phase in {"post_close", "holiday_or_weekend", "pre_open"}:
+            return True, f"极速模式陈旧复用 stale（早于收盘线，缓存 {fetched.strftime('%m-%d %H:%M')}）"
+        return True, f"极速模式复用缓存（{fetched.strftime('%m-%d %H:%M')}）"
 
     if phase in {"post_close", "holiday_or_weekend", "pre_open"}:
-        cutoff = latest_cn_close_cutoff(current)
         if fetched >= cutoff:
             return True, f"已收盘复用终盘缓存（{fetched.strftime('%m-%d %H:%M')}）"
         return False, "旧缓存早于最近收盘线，需补拉终盘数据"
@@ -227,6 +307,8 @@ def can_reuse_tier2_daily_release(
     kind: str,
     refresh_mode: str = "smart",
     retry_cooldown_seconds: int = 300,
+    news_only_max_lag_days: int = 3,
+    news_only_max_age_hours: float = 48.0,
 ) -> tuple[bool, str]:
     """Tier 2 (Fixed daily release: PBOC OMO, Margin RZRQ, CN/US Bonds, ETF Flow)."""
     mode = normalize_refresh_mode(refresh_mode)
@@ -236,56 +318,49 @@ def can_reuse_tier2_daily_release(
     fetched = _parse_timestamp(fetched_at)
     if parsed_date is None and fetched is None:
         return False, "尚无有效缓存"
-    if mode == "news_only":
-        return True, f"极速模式复用缓存（{data_date or (fetched.strftime('%m-%d %H:%M') if fetched else '--')}）"
 
     current = shanghai_now(now)
-    today = current.date()
-    t = current.timetz().replace(tzinfo=None)
-    is_trading = is_cn_trading_day(today)
-    prev_day = previous_cn_trading_day(today)
+    expected = expected_tier2_date(kind, current)
+
+    if mode == "news_only":
+        if fetched is not None:
+            max_h = 72.0 if not is_cn_trading_day(current.date()) else news_only_max_age_hours
+            age_h = (current - fetched).total_seconds() / 3600.0
+            if age_h > max_h:
+                return False, f"极速模式缓存超期（{age_h:.1f}h > {int(max_h)}h），触发重拉"
+        if parsed_date is not None:
+            lag = (expected - parsed_date).days
+            if lag > news_only_max_lag_days:
+                return False, f"极速模式数据日期过旧（{parsed_date.isoformat()} 滞后目标 {expected.isoformat()} 达 {lag} 天），触发重拉"
+            if lag > 0:
+                return True, f"极速模式陈旧复用 stale（数据日 {parsed_date.isoformat()} < 目标 {expected.isoformat()}）"
+            return True, f"极速模式复用缓存（{parsed_date.isoformat()}）"
+        return True, f"极速模式陈旧复用 stale（无数据日，抓取于 {fetched.strftime('%m-%d %H:%M') if fetched else '--'}）"
 
     if kind == "pboc_omo":
-        # PBOC OMO is normally released around 09:20 on CN trading days.
-        expected = today if (is_trading and t >= time(9, 20)) else (today if (is_trading and parsed_date == today) else prev_day)
         if parsed_date is not None and parsed_date >= expected:
             return True, f"央行 OMO 已为最新（{parsed_date.isoformat()}），当日复用"
         return False, f"央行 OMO 尚未更新至 {expected.isoformat()}，尝试拉取"
 
     if kind == "margin":
-        # Exchange margin balance for day T is normally released before 08:30 on T+1.
-        expected = prev_day if (is_trading and t >= time(8, 30)) else (
-            prev_day if is_trading else latest_cn_closed_trading_day(current)
-        )
-        if not is_trading:
-            # On weekends/holidays, the previous Friday's margin is released Saturday morning (~08:30) or already out.
-            expected = latest_cn_closed_trading_day(current)
         if parsed_date is not None and parsed_date >= expected:
             return True, f"两融余额已为最新披露日（{parsed_date.isoformat()}），直接复用"
         if fetched is not None and 0 <= (current - fetched).total_seconds() < retry_cooldown_seconds:
-            return True, f"两融暂未披露新一日数据，{int(retry_cooldown_seconds // 60)} 分钟内避免重复请求"
+            return True, f"两融暂未披露新一日数据（陈旧 stale），{int(retry_cooldown_seconds // 60)} 分钟内避免重复请求"
         return False, f"检查两融最新披露（目标 ≥ {expected.isoformat()}）"
 
     if kind == "bonds":
-        # ChinaBond daily yields typically settle after 17:30 on CN trading days.
-        expected = today if (is_trading and t >= time(17, 30)) else prev_day
-        if not is_trading:
-            expected = latest_cn_closed_trading_day(current)
         if parsed_date is not None and parsed_date >= expected:
             return True, f"国债收益率已为最新（{parsed_date.isoformat()}），直接复用"
         if fetched is not None and 0 <= (current - fetched).total_seconds() < retry_cooldown_seconds:
-            return True, f"国债尚未更新至 {expected.isoformat()}，短冷却复用"
+            return True, f"国债尚未更新至 {expected.isoformat()}（陈旧 stale），短冷却复用"
         return False, f"拉取最新国债收益率（目标 ≥ {expected.isoformat()}）"
 
     if kind == "etf":
-        # ETF daily shares are synced post-close around 18:30 on CN trading days.
-        expected = today if (is_trading and t >= time(18, 30)) else prev_day
-        if not is_trading:
-            expected = latest_cn_closed_trading_day(current)
         if parsed_date is not None and parsed_date >= expected:
             return True, f"ETF 申赎已同步至 {parsed_date.isoformat()}，直接复用"
         if fetched is not None and 0 <= (current - fetched).total_seconds() < retry_cooldown_seconds:
-            return True, f"ETF 尚未落盘 {expected.isoformat()}，短冷却复用"
+            return True, f"ETF 尚未落盘 {expected.isoformat()}（陈旧 stale），短冷却复用"
         return False, f"检查 ETF 最新份额同步（目标 ≥ {expected.isoformat()}）"
 
     # Generic daily fallback
@@ -301,6 +376,7 @@ def can_reuse_tier3_overseas(
     continuous: bool = False,
     refresh_mode: str = "smart",
     ttl_seconds: int = 900,
+    news_only_max_age_hours: float = 48.0,
 ) -> tuple[bool, str]:
     """Tier 3 (US/Global market close batches & continuous FX/VIX anchors)."""
     mode = normalize_refresh_mode(refresh_mode)
@@ -309,21 +385,28 @@ def can_reuse_tier3_overseas(
     fetched = _parse_timestamp(fetched_at)
     if fetched is None:
         return False, "尚无有效缓存"
-    if mode == "news_only":
-        return True, f"极速模式复用海外缓存（{fetched.strftime('%m-%d %H:%M')}）"
 
     current = shanghai_now(now)
     us_close = overseas_window_start(current)
+    current_ny = current.astimezone(NEW_YORK)
+    wd = current_ny.weekday()
+    ny_t = current_ny.timetz().replace(tzinfo=None)
+    ny_weekend_closed = (wd == 4 and ny_t >= time(17, 0)) or wd == 5 or (wd == 6 and ny_t < time(18, 0))
+
+    if mode == "news_only":
+        max_h = 72.0 if ny_weekend_closed else news_only_max_age_hours
+        age_h = (current - fetched).total_seconds() / 3600.0
+        if age_h > max_h:
+            return False, f"极速模式海外缓存超期（{age_h:.1f}h > {int(max_h)}h），强制补拉"
+        if fetched < us_close:
+            return True, f"极速模式陈旧复用海外缓存 stale（早于最近美股收盘，{fetched.strftime('%m-%d %H:%M')}）"
+        return True, f"极速模式复用海外缓存（{fetched.strftime('%m-%d %H:%M')}）"
+
     if not continuous:
         if fetched >= us_close:
             return True, f"美股收盘窗口内复用（{fetched.strftime('%m-%d %H:%M')}）"
         return False, "美股已产生新收盘窗口，需刷新海外映射"
 
-    # Continuous FX / VIX / US10Y: frozen during NY weekend closure (Fri 17:00 NY ~ Sun 18:00 NY)
-    current_ny = current.astimezone(NEW_YORK)
-    wd = current_ny.weekday()
-    ny_t = current_ny.timetz().replace(tzinfo=None)
-    ny_weekend_closed = (wd == 4 and ny_t >= time(17, 0)) or wd == 5 or (wd == 6 and ny_t < time(18, 0))
     if ny_weekend_closed and fetched >= us_close:
         return True, f"海外周末休市复用收盘锚（{fetched.strftime('%m-%d %H:%M')}）"
 
@@ -339,6 +422,7 @@ def can_reuse_tier4_low_freq(
     *,
     refresh_mode: str = "smart",
     max_age_hours: float = 24.0,
+    news_only_max_age_hours: float = 72.0,
     invalidated_by_announcement: bool = False,
 ) -> tuple[bool, str]:
     """Tier 4 (Financial statements, F10, company profile, 90d reports)."""
@@ -350,10 +434,14 @@ def can_reuse_tier4_low_freq(
     fetched = _parse_timestamp(fetched_at)
     if fetched is None:
         return False, "尚无有效缓存"
-    if mode == "news_only":
-        return True, f"极速模式复用基本面缓存（{fetched.strftime('%m-%d %H:%M')}）"
     current = shanghai_now(now)
     age_hours = (current - fetched).total_seconds() / 3600.0
+    if mode == "news_only":
+        if age_hours > news_only_max_age_hours:
+            return False, f"极速模式基本面缓存超期（{age_hours:.1f}h > {int(news_only_max_age_hours)}h），触发刷新"
+        if age_hours >= max_age_hours:
+            return True, f"极速模式陈旧复用基本面缓存 stale（已过 {age_hours:.1f}h，{fetched.strftime('%m-%d %H:%M')}）"
+        return True, f"极速模式复用基本面缓存（{fetched.strftime('%m-%d %H:%M')}）"
     if 0 <= age_hours < max_age_hours:
         return True, f"低频资料 {age_hours:.1f} 小时内有效，直接复用"
     return False, f"低频资料超过 {int(max_age_hours)} 小时，刷新校验"

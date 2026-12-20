@@ -34,8 +34,10 @@ from advisor.web.data_freshness import (
     can_reuse_tier1_a_share,
     can_reuse_tier2_daily_release,
     can_reuse_tier3_overseas,
+    is_stale_reuse_reason,
     normalize_refresh_mode,
     shanghai_now,
+    validate_fresh_tier2_date,
 )
 from advisor.web.db import ResearchDatabase
 from advisor.web.information_collection import EastmoneyResearchProvider, RecipeRegistry
@@ -55,6 +57,10 @@ _ETF_CACHE_LOCK = threading.Lock()
 _ETF_FETCH_LOCK = threading.Lock()
 _ETF_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_at": "", "data": None}
 _ETF_FORCE_COOLDOWN_SECONDS = 15.0
+
+_ROTATION_REFRESH_LOCK = threading.Lock()
+_ROTATION_REFRESH_STATE: dict[str, Any] = {"in_flight": False, "last_ts": 0.0}
+_ROTATION_COOLDOWN_SECONDS = 30.0
 
 
 def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: float = 2.5) -> dict[str, Any]:
@@ -170,8 +176,12 @@ def fetch_etf_snapshot(
 
         sectors.sort(key=lambda item: float(item.get("flow_20d_yi") or -1e9), reverse=True)
         result["sector_flows"] = sectors
-        result["refresh_status"] = "fetched"
-        result["refresh_reason"] = "实时拉取 ETF 看板快照"
+        sig_date = str(((result.get("latest_signal") or {}).get("date")) or "")
+        etf_date_check = validate_fresh_tier2_date(sig_date, "etf", current)
+        result["stale"] = not etf_date_check["fresh"]
+        result["stale_reason"] = "" if etf_date_check["fresh"] else etf_date_check["reason"]
+        result["refresh_status"] = "stale" if result["stale"] else "fetched"
+        result["refresh_reason"] = etf_date_check["reason"] if result["stale"] else "实时拉取 ETF 看板快照"
         with _ETF_CACHE_LOCK:
             _ETF_CACHE["ts"] = time.monotonic()
             _ETF_CACHE["fetched_at"] = result["fetched_at"]
@@ -282,6 +292,8 @@ def load_overview_market_rotation(project_root: Path) -> dict[str, Any]:
             "date": ind.get("date") or "",
             "data_as_of": ind.get("data_as_of") or "",
             "generated_at": ind.get("generated_at") or "",
+            "formula_version": ind.get("formula_version") or "rotation_v2_unified",
+            "source": ind.get("source") or "东方财富55行业轮换",
             "coverage": ind.get("coverage") or 0,
             "total_count": len(ranking),
             "top": top_ind,
@@ -291,6 +303,7 @@ def load_overview_market_rotation(project_root: Path) -> dict[str, Any]:
             "date": ovs.get("date") or "",
             "data_as_of": ovs.get("data_as_of") or (overseas_items[0].get("date") if overseas_items else "") or "",
             "generated_at": ovs.get("generated_at") or "",
+            "source": ovs.get("source") or "海外市场映射",
             "coverage": ovs.get("coverage") or 0,
             "returned": ovs.get("returned") or len(overseas_items),
             "items": overseas_items,
@@ -298,6 +311,7 @@ def load_overview_market_rotation(project_root: Path) -> dict[str, Any]:
         "geopolitics": {
             "date": geo.get("date") or "",
             "generated_at": geo.get("generated_at") or "",
+            "source": geo.get("source") or "国际政治与宏观要闻",
             "headlines": _extract_geopolitical_headlines(geo, limit=8),
         },
     }
@@ -546,6 +560,35 @@ def extract_briefing_file(filename: str, content_base64: str) -> tuple[str, list
     return text, warnings
 
 
+def trigger_overview_market_batches_async(
+    project_root: Path,
+    *,
+    refresh_mode: str = "smart",
+    cooldown_seconds: float = _ROTATION_COOLDOWN_SECONDS,
+) -> bool:
+    """Single-flight, cooldown-guarded background refresh so GET /api/overview never blocks or writes synchronously."""
+    now_mono = time.monotonic()
+    with _ROTATION_REFRESH_LOCK:
+        if _ROTATION_REFRESH_STATE["in_flight"]:
+            return False
+        if refresh_mode != "force_all" and (now_mono - float(_ROTATION_REFRESH_STATE["last_ts"])) < cooldown_seconds:
+            return False
+        _ROTATION_REFRESH_STATE["in_flight"] = True
+        _ROTATION_REFRESH_STATE["last_ts"] = now_mono
+
+    def _bg() -> None:
+        try:
+            refresh_overview_market_batches(project_root, None, refresh_mode=refresh_mode)
+        except Exception:
+            pass
+        finally:
+            with _ROTATION_REFRESH_LOCK:
+                _ROTATION_REFRESH_STATE["in_flight"] = False
+
+    threading.Thread(target=_bg, daemon=True, name="overview-rotation-refresh").start()
+    return True
+
+
 def build_decision_overview(
     db: ResearchDatabase,
     project_root: Path,
@@ -560,7 +603,7 @@ def build_decision_overview(
     macro = fetch_macro_thermometer(refresh_mode=mode, db=db, project_root=project_root)
     etf = fetch_etf_snapshot(resolved_etf_url, refresh_mode=mode)
 
-    rotation_refresh_info: dict[str, Any] = {}
+    rotation_refresh_triggered = False
     if auto_refresh_rotation:
         current = shanghai_now()
         existing_ind = _latest_processed_json(project_root, "eastmoney_industry_rotation_*.json")
@@ -573,12 +616,11 @@ def build_decision_overview(
         )
         need_rotation = mode == "force_all" or not (ind_ok and existing_ind.get("ranking")) or not (ovs_ok and existing_ovs.get("items"))
         if need_rotation:
-            try:
-                rotation_refresh_info = refresh_overview_market_batches(project_root, None, refresh_mode=mode, now=current)
-            except Exception:
-                rotation_refresh_info = {}
+            # Non-blocking single-flight background refresh; GET itself stays strictly read-only & fast
+            rotation_refresh_triggered = trigger_overview_market_batches_async(project_root, refresh_mode=mode)
 
     market_rotation = load_overview_market_rotation(project_root)
+    market_rotation["refresh_in_flight"] = bool(_ROTATION_REFRESH_STATE["in_flight"] or rotation_refresh_triggered)
 
     stock_reports = db.list_stock_deep_dive_reports()
     industry_reports = db.list_industry_chain_reports()

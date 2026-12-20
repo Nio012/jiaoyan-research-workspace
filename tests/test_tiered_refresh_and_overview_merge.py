@@ -385,7 +385,7 @@ def test_industry_advanced_financial_trends_report_fulltext_and_pass2_gap_enrich
         pass2_calls.extend(keywords)
         return [
             {
-                "title": "核聚变商业化提速，2030年市场规模预计超500亿美元，688122与002149深度受益",
+                "title": "核聚变商业化提速，2030年市场规模预计超500亿美元，西部超导(688122)与002149深度受益",
                 "published_at": "2026-12-19 15:00",
                 "source": "券商中国",
                 "summary": "超导磁体产能扩产与市占率集中度快速提升，技术路线向高温超导迭代。",

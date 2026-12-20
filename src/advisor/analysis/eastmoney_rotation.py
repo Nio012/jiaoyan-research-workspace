@@ -96,6 +96,7 @@ def score_observation(obs: IndustryObservation, benchmark_return: float = 3.44) 
         "trend_score": round(trend, 2), "relative_strength_score": round(relative, 2),
         "moneyflow_score": round(moneyflow, 2), "risk_score": round(risk, 2),
         "total_score": round(total, 2), "dates": obs.dates,
+        "formula_version": "rotation_v2_unified",
     }
 
 

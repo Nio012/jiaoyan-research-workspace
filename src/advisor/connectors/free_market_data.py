@@ -25,8 +25,8 @@ from typing import Any
 
 import requests
 
-from advisor.analysis.eastmoney_rotation import load_mapping
-from advisor.web.data_freshness import SHANGHAI, shanghai_now
+from advisor.analysis.eastmoney_rotation import IndustryObservation, load_mapping, score_observation
+from advisor.web.data_freshness import SHANGHAI, latest_cn_closed_trading_day, shanghai_now
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 EASTMONEY_PUSH2_HOSTS: tuple[str, ...] = (
@@ -437,8 +437,81 @@ def fetch_eastmoney_all_boards(
     return rows
 
 
+def fetch_free_a_share_indexes(*, now: datetime | str | None = None) -> dict[str, Any]:
+    """Fetch 6 core A-share indexes via zero-quota Eastmoney push2 (+ Tencent hot-fallback)."""
+    current = shanghai_now(now)
+    targets = (
+        ("上证指数", "000001", "1.000001", "sh000001"),
+        ("沪深300", "000300", "1.000300", "sh000300"),
+        ("中证500", "000905", "1.000905", "sh000905"),
+        ("中证1000", "000852", "1.000852", "sh000852"),
+        ("创业板指", "399006", "0.399006", "sz399006"),
+        ("科创50", "000688", "1.000688", "sh000688"),
+    )
+    fallback_date = latest_cn_closed_trading_day(current).isoformat()
+    data = _http_get_json(
+        "https://push2.eastmoney.com/api/qt/ulist.np/get",
+        params={
+            "fltt": 2,
+            "invt": 2,
+            "fields": "f12,f13,f14,f2,f3,f4,f6,f124",
+            "secids": ",".join(t[2] for t in targets),
+        },
+        timeout=5.0,
+        bypass_proxy=True,
+    )
+    by_code: dict[str, dict[str, Any]] = {}
+    for r in ((data.get("data") or {}).get("diff")) or []:
+        c = str(r.get("f12") or "")
+        if not c:
+            continue
+        ts = r.get("f124")
+        td = datetime.fromtimestamp(float(ts), tz=SHANGHAI).strftime("%Y-%m-%d") if isinstance(ts, (int, float)) and ts > 1e9 else fallback_date
+        by_code[c] = {
+            "close": _to_float(r.get("f2")),
+            "pct_change": _to_float(r.get("f3")),
+            "change": _to_float(r.get("f4")),
+            "amount": _to_float(r.get("f6")),
+            "trade_date": td,
+            "source": "东方财富免费指数直连（零积分）",
+        }
+    if not by_code:
+        parsed = _tencent_quote_raw([t[3] for t in targets])
+        for _name, code, _sec, qk in targets:
+            parts = parsed.get(qk)
+            if parts and len(parts) > 37:
+                dt_raw = str(parts[30] or "")[:8]
+                td = f"{dt_raw[:4]}-{dt_raw[4:6]}-{dt_raw[6:8]}" if len(dt_raw) == 8 and dt_raw.isdigit() else fallback_date
+                amt_wan = _to_float(parts[37])
+                by_code[code] = {
+                    "close": _to_float(parts[3]),
+                    "pct_change": _to_float(parts[32]),
+                    "change": _to_float(parts[31]),
+                    "amount": amt_wan * 10000.0 if amt_wan is not None else None,
+                    "trade_date": td,
+                    "source": "腾讯免费指数直连（零积分热备）",
+                }
+    indexes: list[dict[str, Any]] = []
+    for name, code, _sec, _qk in targets:
+        row = by_code.get(code)
+        if row and row.get("close") is not None:
+            indexes.append({"name": name, "code": code, **row})
+    dates = [it["trade_date"] for it in indexes if it.get("trade_date")]
+    return {
+        "date": current.date().isoformat(),
+        "data_as_of": max(dates) if dates else fallback_date,
+        "coverage": round(len(indexes) / len(targets), 4),
+        "indexes": indexes,
+        "missing": [name for name, code, _, _ in targets if code not in by_code],
+        "generated_at": current.isoformat(timespec="seconds"),
+        "source": indexes[0]["source"] if indexes else "零积分指数通道",
+        "fresh_batch_count": 1 if indexes else 0,
+        "total_batches": 1,
+    }
+
+
 def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str | None = None) -> dict[str, Any]:
-    """Build full 55-industry rotation ranking from zero-quota Eastmoney live industry boards."""
+    """Build full 55-industry rotation ranking using the unified score_observation formula."""
     current = shanghai_now(now)
     mapping_path = Path(project_root) / "config" / "eastmoney_industry_mapping.yaml"
     mapping = load_mapping(mapping_path) if mapping_path.exists() else {}
@@ -447,8 +520,8 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
         return {}
 
     by_name = {b["name"]: b for b in boards}
-    # Determine latest trading date from SH index live quote timestamp (fast, direct)
-    as_of_date = current.date().isoformat()
+    # Determine latest trading date from SH index live quote timestamp (fallback to latest closed CN trading day)
+    as_of_date = latest_cn_closed_trading_day(current).isoformat()
     idx_data = _http_get_json(
         "https://push2.eastmoney.com/api/qt/ulist.np/get",
         params={"fltt": 2, "invt": 2, "fields": "f12,f124", "secids": "1.000001"},
@@ -461,18 +534,24 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
 
     def _match_board(industry: str, proxy: str) -> dict[str, Any] | None:
         candidates = [proxy, industry, *INDUSTRY_NAME_ALIASES.get(proxy, ()), *INDUSTRY_NAME_ALIASES.get(industry, ())]
+        # 1. Exact match only first
         for cand in candidates:
             if cand in by_name:
                 return by_name[cand]
-        # Substring fallback
+        # 2. Controlled forward prefix/substring match (disallow short reverse substring mismatch)
         for cand in candidates:
-            clean = cand.replace("行业", "").replace("设备", "").strip()
+            clean = cand.replace("行业", "").strip()
             if len(clean) < 2:
                 continue
             for bname, brow in by_name.items():
-                if clean in bname or bname.replace("行业", "") in cand:
+                bclean = bname.replace("行业", "").strip()
+                if bclean == clean or (len(clean) >= 3 and clean in bclean) or (len(bclean) >= 3 and bclean == clean[:len(bclean)]):
                     return brow
         return None
+
+    # Use median board return as contemporaneous market benchmark for unified relative_strength_score
+    all_chgs = sorted(float(b["change_pct"]) for b in boards if b.get("change_pct") is not None)
+    benchmark_return = all_chgs[len(all_chgs) // 2] if all_chgs else 0.0
 
     rows: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
@@ -483,15 +562,22 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
         if not b:
             missing.append({"industry": industry, "proxy_industry": proxy})
             continue
-        chg = b.get("change_pct") or 0.0
-        inflow = b.get("main_net_inflow_yi") or 0.0
+        chg = float(b.get("change_pct") or 0.0)
+        amt = float(b.get("amount_yi") or 0.0)
+        inflow = float(b.get("main_net_inflow_yi") or 0.0)
         up_n = b.get("up_count") or 0
         dn_n = b.get("down_count") or 0
         breadth = (up_n / max(1, up_n + dn_n)) * 100.0 if (up_n + dn_n) > 0 else 50.0
-        # Transparent 0-100 composite score: price momentum (50%) + main flow (25%) + breadth (25%)
-        mom_score = max(5.0, min(95.0, 50.0 + chg * 12.0))
-        flow_score = max(5.0, min(95.0, 50.0 + inflow * 1.5))
-        total_score = round(mom_score * 0.50 + flow_score * 0.25 + breadth * 0.25, 1)
+
+        obs = IndustryObservation(
+            source_industry=b["name"],
+            dates=[as_of_date],
+            daily_returns=[chg],
+            amounts_billion=[amt],
+            moneyflows_billion=[inflow],
+        )
+        scored = score_observation(obs, benchmark_return=benchmark_return)
+        total_score = float(scored["total_score"])
         conclusion = (
             "超配观察" if total_score >= 70
             else "重点观察" if total_score >= 58
@@ -499,11 +585,13 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
             else "低配/风险"
         )
         rows.append({
+            **scored,
             "industry": industry,
             "proxy_industry": b["name"],
             "board_code": b["code"],
             "is_proxy": industry != b["name"],
             "total_score": total_score,
+            "formula_version": "rotation_v2_unified",
             "conclusion": conclusion,
             "dates": [as_of_date],
             "changes": [f"{chg:+.2f}%"],
@@ -513,7 +601,7 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
             "net_inflow": inflow,
             "breadth_pct": round(breadth, 1),
             "leader_name": b.get("leader_name") or "",
-            "source": "东方财富免费行业板块实时接口",
+            "source": "东方财富免费行业板块实时接口（统一公式 rotation_v2_unified）",
         })
 
     rows.sort(key=lambda r: (float(r["total_score"]), float(r.get("latest_change_pct") or 0.0)), reverse=True)
@@ -523,12 +611,14 @@ def fetch_free_55_industry_rotation(project_root: Path, *, now: datetime | str |
     return {
         "date": current.date().isoformat(),
         "data_as_of": as_of_date,
+        "formula_version": "rotation_v2_unified",
+        "benchmark_return": round(benchmark_return, 4),
         "coverage": round(len(rows) / max(1, len(target_pairs)), 4),
         "ranking": rows,
         "missing": missing,
         "requested": len(target_pairs),
         "generated_at": current.isoformat(timespec="seconds"),
-        "source": "东方财富免费行业板块实时接口（零积分）",
+        "source": "东方财富免费行业板块实时接口（零积分 · 统一公式 rotation_v2_unified）",
         "fresh_batch_count": 11 if rows else 0,
         "total_batches": 11,
     }
@@ -1400,23 +1490,61 @@ def audit_and_enrich_chain_gaps(
                     coverage_report[dim_key]["pass2_added"] = len(items)
                     pass2_added_total += len(items)
 
-    # 3. Niche-chain leader backfill: if < 4 A-share leaders were found in Pass 1, mine ticker codes from reports & news
+    # 3. Niche-chain leader backfill with triple verification (code + name co-occurrence + chain-relevant document)
     backfilled_companies: list[dict[str, Any]] = []
     backfilled_trends: list[dict[str, Any]] = []
+    rejected_backfill_codes: list[str] = []
     if len(constituents) < 4:
         existing_tickers = {str(c.get("ticker") or "") for c in constituents}
-        all_blobs = [f"{r.get('stock_code','')} {r.get('title','')} {r.get('fulltext_excerpt','')}" for r in reports]
-        all_blobs.extend(f"{n.get('title','')} {n.get('summary','')}" for n in news)
-        for ev_list in pass2_evidence.values():
-            all_blobs.extend(f"{e.get('title','')} {e.get('summary','')}" for e in ev_list)
         code_counts: dict[str, int] = {}
-        for blob in all_blobs:
+        code_contexts: dict[str, list[str]] = {}
+        report_explicit_codes: set[str] = set()
+
+        def _collect_from_doc(blob: str, explicit_code: str = "") -> None:
+            blob_l = blob.lower()
+            if not any(tok in blob_l for tok in tokens):
+                return
+            if explicit_code and explicit_code not in existing_tickers and re.fullmatch(r"(?:000|001|002|003|300|301|600|601|603|605|688|689)\d{3}", explicit_code):
+                report_explicit_codes.add(explicit_code)
+                code_counts[explicit_code] = code_counts.get(explicit_code, 0) + 2
+                code_contexts.setdefault(explicit_code, []).append(blob)
             for m in re.findall(r"(?<!\d)((?:000|001|002|003|300|301|600|601|603|605|688|689)\d{3})(?!\d)", blob):
                 if m not in existing_tickers:
                     code_counts[m] = code_counts.get(m, 0) + 1
+                    code_contexts.setdefault(m, []).append(blob)
+
+        for r in reports:
+            _collect_from_doc(
+                f"{r.get('stock_code','')} {r.get('stock_name','')} {r.get('industry_name','')} {r.get('title','')} {r.get('fulltext_excerpt','')}",
+                explicit_code=str(r.get("stock_code") or "").strip(),
+            )
+        for n in news:
+            _collect_from_doc(f"{n.get('title','')} {n.get('summary','')}")
+        for ev_list in pass2_evidence.values():
+            for e in ev_list:
+                _collect_from_doc(f"{e.get('title','')} {e.get('summary','')}")
+
         candidate_codes = [c for c, _ in sorted(code_counts.items(), key=lambda kv: -kv[1])[:8]]
         if candidate_codes:
-            backfilled_companies = fetch_free_stock_rich_snapshots(candidate_codes)
+            fetched_cands = fetch_free_stock_rich_snapshots(candidate_codes)
+            for comp in fetched_cands:
+                ticker = str(comp.get("ticker") or "")
+                cname = str(comp.get("name") or "").strip()
+                mcap = comp.get("market_cap_yi")
+                if not ticker or not cname or not (isinstance(mcap, (int, float)) and mcap > 0):
+                    rejected_backfill_codes.append(ticker or "unknown")
+                    continue
+                ctxs = " ".join(code_contexts.get(ticker) or [])
+                clean_name = re.sub(r"^(?:\*?ST|S\*?ST|N|C)", "", cname)
+                name_cooccurs = bool(clean_name and len(clean_name) >= 2 and (clean_name in ctxs or clean_name[:2] in ctxs))
+                explicit_rep = ticker in report_explicit_codes
+                # Require either explicit brokerage report stock_code match OR name+code co-occurrence in chain-relevant text
+                if explicit_rep or name_cooccurs:
+                    comp["backfilled"] = True
+                    comp["backfill_verification"] = "研报代码+赛道匹配" if explicit_rep else "代码与公司名在赛道文中共同出现"
+                    backfilled_companies.append(comp)
+                else:
+                    rejected_backfill_codes.append(f"{ticker}({cname})")
             if backfilled_companies and len(financial_trends) < 3:
                 backfilled_trends = fetch_free_stock_financial_trends(backfilled_companies, max_companies=max(1, 5 - len(financial_trends)))
 
@@ -1433,6 +1561,7 @@ def audit_and_enrich_chain_gaps(
         "pass2_added_count": pass2_added_total,
         "pass2_evidence": pass2_evidence,
         "backfilled_companies": backfilled_companies,
+        "rejected_backfill_codes": rejected_backfill_codes,
         "backfilled_trends": backfilled_trends,
         "dimension_coverage": coverage_report,
         "remaining_gaps": remaining_gaps,
@@ -1608,11 +1737,22 @@ def fetch_free_industry_chain_bundle(chain_name: str, *, now: datetime | str | N
     avg_chg = round(sum(float(c.get("change_pct") or 0.0) for c in constituents) / len(constituents), 2) if constituents else None
     fulltext_count = sum(1 for r in reports if r.get("has_fulltext"))
 
+    # Derive real market trade date (never forge Sunday/holiday fetch date as market data_as_of)
+    cn_trade_date = latest_cn_closed_trading_day(current).isoformat()
+    ovs_dates = [d for o in overseas for d in (o.get("dates") or []) if d]
+    ovs_as_of = max(ovs_dates) if ovs_dates else cn_trade_date
+    rep_dates = [str(r.get("date") or "")[:10] for r in reports if r.get("date")]
+    rep_as_of = max(rep_dates) if rep_dates else cn_trade_date
+    news_dates = [str(n.get("published_at") or "")[:10] for n in news if n.get("published_at")]
+    news_as_of = max(news_dates) if news_dates else current.date().isoformat()
+
     return {
         "chain_name": chain_name,
         "fetched_at": current.isoformat(timespec="seconds"),
-        "date": current.date().isoformat(),
+        "date": cn_trade_date,
+        "data_as_of": cn_trade_date,
         "market": {
+            "data_as_of": cn_trade_date,
             "primary_board": resolved["primary_board"],
             "related_boards": resolved["matched_boards"],
             "leader_count": len(constituents),
@@ -1622,18 +1762,21 @@ def fetch_free_industry_chain_bundle(chain_name: str, *, now: datetime | str | N
             "source": "东方财富免费板块与成分实时汇总（零积分）",
         },
         "constituents": {
+            "data_as_of": cn_trade_date,
             "count": len(constituents),
             "companies": constituents,
             "financial_trends": financial_trends,
             "source": "东方财富实时市值/估值/财务快照 + F10 近3年及近4期财务趋势（零积分）",
         },
         "reports": {
+            "data_as_of": rep_as_of,
             "count": len(reports),
             "fulltext_count": fulltext_count,
             "items": reports,
             "source": f"东方财富近90天券商研报 + Top {fulltext_count} 篇正文自动精读（零积分）",
         },
         "news": {
+            "data_as_of": news_as_of,
             "count": len(news),
             "items": news,
             "gap_enrichment": {
@@ -1645,10 +1788,12 @@ def fetch_free_industry_chain_bundle(chain_name: str, *, now: datetime | str | N
                 "dimension_coverage": gap_enrichment["dimension_coverage"],
                 "remaining_gaps": gap_enrichment["remaining_gaps"],
                 "backfilled_leader_count": len(gap_enrichment.get("backfilled_companies") or []),
+                "rejected_backfill_codes": gap_enrichment.get("rejected_backfill_codes") or [],
             },
             "source": "东方财富实时产业新闻检索 + Pass 2 缺口定向二次补搜（Tier 0 零积分）",
         },
         "overseas": {
+            "data_as_of": ovs_as_of,
             "count": len(overseas),
             "items": overseas,
             "source": "东方财富全球行情直连（零积分）",

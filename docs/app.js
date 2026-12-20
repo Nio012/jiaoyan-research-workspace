@@ -59,13 +59,6 @@ const researchStageNames = {
   failed: "运行失败",
 };
 
-// Kept as documented compatibility routes for older local clients; the UI uses research runs.
-const legacyGenerationEndpoints = Object.freeze({
-  premarket: "/api/reports/generate",
-  stock: "/api/stocks/reports/generate",
-  industry: "/api/industry/reports/generate",
-});
-
 function todayShanghaiDate() {
   const parts = Object.fromEntries(
     new Intl.DateTimeFormat("zh-CN", {
@@ -460,7 +453,11 @@ function renderOverview() {
   omoBox.className = `ov-omo-box ${netOmo > 0 ? "net-pos" : netOmo < 0 ? "net-neg" : ""}`;
   if (netOmo !== null && netOmo !== undefined) {
     const dir = netOmo > 0 ? "净投放" : netOmo < 0 ? "净回笼" : "完全对冲（0）";
-    omoBox.innerHTML = `<b>央行公开市场逆回购（${esc(omo.date || "--")}）：${dir} ${Math.abs(Number(netOmo)).toFixed(0)} 亿元</b><br><small>当日投放 ${omo.injection_yi ?? "--"} 亿 − 到期 ${omo.maturity_yi ?? "--"} 亿${omo.rate_pct ? ` ｜ 7天利率 ${omo.rate_pct}%` : ""} ｜ 来源：${esc(omo.source || "央行")}</small>`;
+    const omoFlags = [
+      omo.auto_parsed ? "自动解析，供核验" : "",
+      omo.cached_fallback ? `缓存回退·${omo.date || "--"}` : omo.stale ? `数据滞后·${omo.date || "--"}` : "",
+    ].filter(Boolean).join(" · ");
+    omoBox.innerHTML = `<b>央行公开市场逆回购（${esc(omo.date || "--")}）：${dir} ${Math.abs(Number(netOmo)).toFixed(0)} 亿元${omoFlags ? ` [${esc(omoFlags)}]` : ""}</b><br><small>当日投放 ${omo.injection_yi ?? "--"} 亿 − 到期 ${omo.maturity_yi ?? "--"} 亿${omo.rate_pct ? ` ｜ 7天利率 ${omo.rate_pct}%` : ""} ｜ 来源：${esc(omo.source || "央行")}</small>`;
   } else {
     omoBox.innerHTML = `<b>央行公开市场逆回购（OMO）净投放：暂未自动抓到</b><br><small>${esc(omo.headline || "点击右上角「校准央行 OMO」可 5 秒录入当日投放与到期金额")}</small>`;
   }
@@ -663,7 +660,7 @@ function renderOverviewCacheAudit(rs = {}) {
   const items = Object.values(rs.items || {});
   const modeName = { smart: "智能分层", news_only: "仅刷新闻", force_all: "强制全量" }[rs.refresh_mode] || "智能分层";
   sumEl.textContent = `分层刷新审计（${modeName}）：复用 ${rs.reused_count ?? 0} 项 · 实时新拉 ${rs.fetched_count ?? 0} 项（点击展开明细）`;
-  const badgeText = { fetched: "实时新拉", reused: "缓存复用", fallback: "回退缓存", missing: "缺失", offline: "离线" };
+  const badgeText = { fetched: "实时新拉", reused: "缓存复用", stale: "滞后降权", fallback: "回退缓存", missing: "缺失", offline: "离线" };
   gridEl.innerHTML = items.length
     ? items.map((it) => `
         <div class="ov-cache-item">
@@ -689,7 +686,7 @@ function renderOverviewMarketRotation(rot = {}) {
   const geo = rot.geopolitics || {};
   if ($("#ov-rot-date")) {
     $("#ov-rot-date").textContent = ind.data_as_of
-      ? `数据截至 ${ind.data_as_of} · 覆盖 ${ind.total_count || 0} 行业`
+      ? `数据截至 ${ind.data_as_of} · 覆盖 ${ind.total_count || 0} 行业 · 公式 ${ind.formula_version || "rotation_v2_unified"}`
       : "暂无 55 行业缓存";
   }
   const renderRows = (rows) => rows.length
@@ -711,7 +708,8 @@ function renderOverviewMarketRotation(rot = {}) {
   if ($("#ov-rot-bot-tbody")) $("#ov-rot-bot-tbody").innerHTML = renderRows(ind.bottom || []);
 
   if ($("#ov-ovs-date")) {
-    $("#ov-ovs-date").textContent = ovs.date ? `更新于 ${ovs.date} · ${ovs.returned || 0} 项` : "暂无海外缓存";
+    const ovsAsOf = ovs.data_as_of || ovs.date || "";
+    $("#ov-ovs-date").textContent = ovsAsOf ? `数据截至 ${ovsAsOf} · ${ovs.returned || 0} 项` : "暂无海外缓存";
   }
   if ($("#ov-ovs-tbody")) {
     const items = ovs.items || [];

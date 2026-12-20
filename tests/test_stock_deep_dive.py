@@ -735,7 +735,7 @@ def test_frontend_wires_stock_deep_dive_page():
     assert html.index('id="stock-report-list"') < html.index('class="stock-generator"', html.index('id="view-stocks"'))
     assert "/api/stocks/documents/upload" in script
     assert "for (const file of files)" in script
-    assert "/api/stocks/reports/generate" in script
+    assert "/api/research-runs" in script
     assert "/api/stocks/reports" in script
     assert "renderStockReports" in script
     assert "正在粗读年报/季报材料" in script

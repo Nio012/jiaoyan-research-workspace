@@ -8,6 +8,7 @@ import os
 import re
 import secrets as stdlib_secrets
 import threading
+import time
 import urllib.request
 from datetime import datetime
 from http import HTTPStatus
@@ -48,6 +49,10 @@ from advisor.web.decision_overview import (
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 STATIC_ROOT = Path(__file__).with_name("static")
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class ConflictError(RuntimeError):
+    """Raised when a duplicate concurrent pipeline or research run is requested (maps to HTTP 409)."""
 
 
 def load_project_env(project_root: Path = PROJECT_ROOT) -> None:
@@ -109,6 +114,8 @@ class AdvisorWebApp:
         self.jobs = DataJobManager(project_root, self.db, self.secrets)
         self._research_threads: dict[str, threading.Thread] = {}
         self._research_lock = threading.Lock()
+        self._pipeline_threads: dict[str, threading.Thread] = {}
+        self._pipeline_lock = threading.Lock()
         for run in self.db.list_research_runs(limit=30):
             if run.get("status") in {"queued", "running"}:
                 self.db.update_research_run(
@@ -118,6 +125,11 @@ class AdvisorWebApp:
                     error_message="服务重启前任务被中断，请重新点击生成",
                     finished_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
                 )
+        self.db.recover_stale_full_pipeline_runs()
+        try:
+            self.db.prune_prompt_logs(retention_days=30)
+        except Exception:
+            pass
         self.db.sync_reports(project_root)
 
     def _research_spec(self, module: str, body: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
@@ -247,17 +259,59 @@ class AdvisorWebApp:
         thread.start()
         return run
 
+    def _load_report_for_run(self, module: str, run: dict[str, Any]) -> dict[str, Any] | None:
+        report_id = str(run.get("report_id") or "")
+        if not report_id:
+            return None
+        if module == "stock":
+            return self.db.get_stock_deep_dive_report(report_id)
+        if module == "industry":
+            return self.db.get_industry_chain_report(report_id)
+        return self.db.get_report(int(report_id)) if report_id.isdigit() else None
+
+    def start_and_wait_research_run(
+        self,
+        module: str,
+        body: dict[str, Any],
+        *,
+        max_wait_seconds: float = 30.0,
+    ) -> tuple[int, dict[str, Any]]:
+        """Unified async execution for legacy /generate endpoints with bounded wait (max 30s -> HTTP 202)."""
+        run = self.start_research_run(module, body)
+        run_id = run["id"]
+        with self._research_lock:
+            thread = self._research_threads.get(run_id)
+        if thread is not None and max_wait_seconds > 0:
+            thread.join(timeout=max_wait_seconds)
+        latest = self.db.get_research_run(run_id) or run
+        status = str(latest.get("status") or "")
+        if status == "failed":
+            raise ValueError(str(latest.get("error_message") or "研究运行失败"))
+        if status == "completed":
+            report = self._load_report_for_run(module, latest)
+            if not report:
+                raise RuntimeError("研究运行完成，但未找到生成报告")
+            payload: dict[str, Any] = {"run": latest, "report": report}
+            if module == "stock":
+                payload["stock_reports"] = self.db.list_stock_deep_dive_reports()
+            elif module == "industry":
+                payload["industry_reports"] = self.db.list_industry_chain_reports()
+            else:
+                payload["reports"] = self.db.list_reports()
+            return 201, payload
+        # Still running past wait cap -> release HTTP worker immediately with 202 + poll_url
+        return 202, {
+            "run": latest,
+            "status": "accepted",
+            "poll_url": f"/api/research-runs/{run_id}",
+            "message": f"研究任务已在后台运行（超过 {int(max_wait_seconds)} 秒等待上限），请轮询 poll_url 获取进度与报告",
+        }
+
     def run_research_sync(self, module: str, body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         run = self._execute_research(module, body)
         if run.get("status") == "failed":
             raise ValueError(str(run.get("error_message") or "研究运行失败"))
-        report_id = str(run.get("report_id") or "")
-        if module == "stock":
-            report = self.db.get_stock_deep_dive_report(report_id)
-        elif module == "industry":
-            report = self.db.get_industry_chain_report(report_id)
-        else:
-            report = self.db.get_report(int(report_id)) if report_id.isdigit() else None
+        report = self._load_report_for_run(module, run)
         if not report:
             raise RuntimeError("研究运行完成，但未找到生成报告")
         return run, report
@@ -273,98 +327,123 @@ class AdvisorWebApp:
         profile = self.db.get_profile(profile_id)
         if not profile or not profile.get("enabled"):
             raise ValueError("所选推理模型不存在或未启用")
+        # N3: Pre-check API key for non-keyless models before creating a background run
+        if (
+            not is_keyless_profile(profile)
+            and not self.secrets.has(profile_id)
+            and not getattr(self.llm_client, "supports_mock_fallback", False)
+        ):
+            raise ValueError(f"所选模型「{profile.get('name') or profile_id}」尚未保存 API Key，请先在模型设置页配置")
         mode = normalize_refresh_mode(refresh_mode)
-        run = self.db.create_full_pipeline_run(profile_id=profile_id, include_premarket=True)
-        run_id = run["id"]
+        # N1: Concurrent deduplication & thread cleanup
+        with self._pipeline_lock:
+            for rid, thread in list(self._pipeline_threads.items()):
+                if not thread.is_alive():
+                    self._pipeline_threads.pop(rid, None)
+            active = [r for r in self.db.list_full_pipeline_runs(limit=10) if r.get("status") in {"queued", "running"}]
+            if active:
+                raise ConflictError(f"已有全量推演任务正在运行（{active[0]['id']}），请等待其完成后再发起")
+            # P1-#10: Persist actual include_premarket value honestly
+            run = self.db.create_full_pipeline_run(
+                profile_id=profile_id,
+                include_premarket=bool(include_premarket),
+                step_total=3,
+            )
+            run_id = run["id"]
 
-        def worker() -> None:
-            warnings: list[str] = []
-            step_total = 3
-            mode_label = {
-                "smart": "智能分层（收盘复用 · 新闻必刷）",
-                "news_only": "仅刷实时新闻（极速推演）",
-                "force_all": "强制全量重刷",
-            }.get(mode, mode)
-            try:
-                self.db.update_full_pipeline_run(
-                    run_id,
-                    step_index=1,
-                    step_total=step_total,
-                    stage_label=f"步骤 1/3：[{mode_label}] 刷新双温度计、ETF 资金流与实时政策快讯…",
-                )
+            def worker() -> None:
+                warnings: list[str] = []
+                step_total = 3
+                mode_label = {
+                    "smart": "智能分层（收盘复用 · 新闻必刷）",
+                    "news_only": "仅刷实时新闻（极速推演）",
+                    "force_all": "强制全量重刷",
+                }.get(mode, mode)
                 try:
-                    build_decision_overview(self.db, self.project_root, refresh_mode=mode)
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        step_index=1,
+                        step_total=step_total,
+                        stage_label=f"步骤 1/3：[{mode_label}] 刷新双温度计、ETF 资金流与实时政策快讯…",
+                    )
+                    try:
+                        build_decision_overview(self.db, self.project_root, refresh_mode=mode)
+                    except Exception as exc:
+                        warnings.append(f"实时数据刷新部分异常：{exc}")
+
+                    premarket_id = ""
+                    batch_summary: dict[str, Any] = {}
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        step_index=2,
+                        step_total=step_total,
+                        stage_label=f"步骤 2/3：[{mode_label}] 校验 55 行业轮换、海外映射并重拉国际实时新闻…",
+                        warnings_json=json.dumps(warnings, ensure_ascii=False),
+                    )
+                    try:
+                        if include_premarket:
+                            _prun, preport = self.run_research_sync(
+                                "premarket",
+                                {"profile_id": profile_id, "research_mode": "standard", "refresh_mode": mode},
+                            )
+                            premarket_id = str(preport.get("id") or "")
+                        else:
+                            batch_summary = refresh_overview_market_batches(
+                                self.project_root,
+                                self.secrets,
+                                refresh_mode=mode,
+                            )
+                            if batch_summary.get("errors"):
+                                warnings.extend(batch_summary["errors"])
+                    except Exception as exc:
+                        warnings.append(f"行业/海外/国际新闻更新部分未完成（已继续执行综合研判）：{exc}")
+
+                    batch_note = f"（{batch_summary['summary']}）" if batch_summary.get("summary") else ""
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        step_index=3,
+                        step_total=step_total,
+                        stage_label=f"步骤 3/3：聚合宏观、行业轮换、海外映射、实时新闻与外部研报，生成统一综合研判…{batch_note}",
+                        premarket_report_id=premarket_id,
+                        warnings_json=json.dumps(warnings, ensure_ascii=False),
+                    )
+                    synth = synthesize_decision_overview(
+                        db=self.db,
+                        secrets=self.secrets,
+                        client=self.llm_client,
+                        project_root=self.project_root,
+                        profile_id=profile_id,
+                        user_focus=focus,
+                        refresh_mode=mode,
+                        batch_refresh_summary=batch_summary,
+                    )
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        status="completed",
+                        step_index=step_total,
+                        step_total=step_total,
+                        stage_label=f"全量推演已完成{batch_note}",
+                        premarket_report_id=premarket_id,
+                        synthesis_id=str(synth.get("id") or ""),
+                        warnings_json=json.dumps(warnings, ensure_ascii=False),
+                        finished_at=datetime.now().isoformat(timespec="seconds"),
+                    )
                 except Exception as exc:
-                    warnings.append(f"实时数据刷新部分异常：{exc}")
+                    self.db.update_full_pipeline_run(
+                        run_id,
+                        status="failed",
+                        stage_label="全量推演失败",
+                        error_message=str(exc),
+                        warnings_json=json.dumps(warnings, ensure_ascii=False),
+                        finished_at=datetime.now().isoformat(timespec="seconds"),
+                    )
+                finally:
+                    with self._pipeline_lock:
+                        self._pipeline_threads.pop(run_id, None)
 
-                premarket_id = ""
-                batch_summary: dict[str, Any] = {}
-                self.db.update_full_pipeline_run(
-                    run_id,
-                    step_index=2,
-                    step_total=step_total,
-                    stage_label=f"步骤 2/3：[{mode_label}] 校验 55 行业轮换、海外映射并重拉国际实时新闻…",
-                    warnings_json=json.dumps(warnings, ensure_ascii=False),
-                )
-                try:
-                    if include_premarket:
-                        _prun, preport = self.run_research_sync(
-                            "premarket",
-                            {"profile_id": profile_id, "research_mode": "standard", "refresh_mode": mode},
-                        )
-                        premarket_id = str(preport.get("id") or "")
-                    else:
-                        batch_summary = refresh_overview_market_batches(
-                            self.project_root,
-                            self.secrets,
-                            refresh_mode=mode,
-                        )
-                        if batch_summary.get("errors"):
-                            warnings.extend(batch_summary["errors"])
-                except Exception as exc:
-                    warnings.append(f"行业/海外/国际新闻更新部分未完成（已继续执行综合研判）：{exc}")
-
-                batch_note = f"（{batch_summary['summary']}）" if batch_summary.get("summary") else ""
-                self.db.update_full_pipeline_run(
-                    run_id,
-                    step_index=3,
-                    step_total=step_total,
-                    stage_label=f"步骤 3/3：聚合宏观、行业轮换、海外映射、实时新闻与外部研报，生成统一综合研判…{batch_note}",
-                    premarket_report_id=premarket_id,
-                    warnings_json=json.dumps(warnings, ensure_ascii=False),
-                )
-                synth = synthesize_decision_overview(
-                    db=self.db,
-                    secrets=self.secrets,
-                    client=self.llm_client,
-                    project_root=self.project_root,
-                    profile_id=profile_id,
-                    user_focus=focus,
-                    refresh_mode=mode,
-                    batch_refresh_summary=batch_summary,
-                )
-                self.db.update_full_pipeline_run(
-                    run_id,
-                    status="completed",
-                    step_index=step_total,
-                    step_total=step_total,
-                    stage_label=f"全量推演已完成{batch_note}",
-                    premarket_report_id=premarket_id,
-                    synthesis_id=str(synth.get("id") or ""),
-                    warnings_json=json.dumps(warnings, ensure_ascii=False),
-                    finished_at=datetime.now().isoformat(timespec="seconds"),
-                )
-            except Exception as exc:
-                self.db.update_full_pipeline_run(
-                    run_id,
-                    status="failed",
-                    stage_label="全量推演失败",
-                    error_message=str(exc),
-                    warnings_json=json.dumps(warnings, ensure_ascii=False),
-                    finished_at=datetime.now().isoformat(timespec="seconds"),
-                )
-
-        threading.Thread(target=worker, daemon=True, name=f"full-pipeline-{run_id[:8]}").start()
+            thread = threading.Thread(target=worker, daemon=True, name=f"full-pipeline-{run_id[:8]}")
+            self._pipeline_threads[run_id] = thread
+            thread.start()
         return run
 
     def profiles_safe(self) -> list[dict[str, Any]]:
@@ -632,13 +711,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/stocks/documents/upload":
                 return self._json(self.app.stocks.save_cninfo_upload(body), 201)
             if path == "/api/reports/generate":
-                run, report = self.app.run_research_sync("premarket", body)
-                return self._json({"run": run, "report": report, "reports": self.app.db.list_reports()}, 201)
+                code, payload = self.app.start_and_wait_research_run("premarket", body)
+                return self._json(payload, code)
             if path == "/api/reports/sync":
                 return self._json({"result": self.app.db.sync_reports(self.app.project_root), "reports": self.app.db.list_reports()})
             if path == "/api/stocks/reports/generate":
-                run, report = self.app.run_research_sync("stock", body)
-                return self._json({"run": run, "report": report, "stock_reports": self.app.db.list_stock_deep_dive_reports()}, 201)
+                code, payload = self.app.start_and_wait_research_run("stock", body)
+                return self._json(payload, code)
             if path == "/api/stocks/reports/import":
                 code = normalize_stock_code(str(body.get("stock_code") or ""))
                 name = str(body.get("stock_name") or code).strip()
@@ -685,16 +764,33 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._json(run, 202)
             if path == "/api/overview/omo":
-                inj = float(body.get("injection_yi"))
-                mat = float(body.get("maturity_yi"))
+                raw_inj = body.get("injection_yi")
+                raw_mat = body.get("maturity_yi")
+                if raw_inj in (None, "") or raw_mat in (None, ""):
+                    raise ValueError("缺少必填参数：injection_yi（投放额）和 maturity_yi（到期额）均为必填数值")
+                try:
+                    inj = float(raw_inj)
+                    mat = float(raw_mat)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("injection_yi 和 maturity_yi 必须为有效数字") from exc
+                if inj < 0 or mat < 0 or inj > 50000 or mat > 50000:
+                    raise ValueError("投放额与到期额须在 0–50000 亿元合理区间内")
                 net = round(inj - mat, 2)
                 rate = body.get("rate_pct")
+                rate_val: float | None = None
+                if rate not in (None, ""):
+                    try:
+                        rate_val = float(rate)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("rate_pct 必须为有效数字") from exc
+                    if not (0.5 <= rate_val <= 5.0):
+                        raise ValueError("逆回购利率 rate_pct 须在 0.5%–5.0% 合理区间内")
                 omo_payload = {
                     "date": str(body.get("date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())[:10],
                     "injection_yi": round(inj, 2),
                     "maturity_yi": round(mat, 2),
                     "net_injection_yi": net,
-                    "rate_pct": float(rate) if rate not in (None, "") else None,
+                    "rate_pct": rate_val,
                     "headline": str(body.get("headline") or f"央行逆回购投放 {inj:.0f} 亿、到期 {mat:.0f} 亿，净{'投放' if net >= 0 else '回笼'} {abs(net):.0f} 亿"),
                     "source": str(body.get("source") or "手动/AI 校准"),
                 }
@@ -724,8 +820,8 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                 item = self.app.db.save_watchlist_item(body)
                 return self._json({"item": item, "watchlist": self.app.db.list_watchlist()}, 201)
             if path == "/api/industry/reports/generate":
-                run, report = self.app.run_research_sync("industry", body)
-                return self._json({"run": run, "report": report, "industry_reports": self.app.db.list_industry_chain_reports()}, 201)
+                code, payload = self.app.start_and_wait_research_run("industry", body)
+                return self._json(payload, code)
             if path == "/api/attribution/trades":
                 trade = self.app.attribution.save_trade(body)
                 return self._json({"trade": trade, "trades": self.app.db.list_trade_records()}, 201)
@@ -780,6 +876,8 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             return self._error("API 路径不存在", 404)
         except PermissionError as exc:
             self._error(str(exc), 415)
+        except ConflictError as exc:
+            self._error(str(exc), 409)
         except (ValueError, LLMError, json.JSONDecodeError) as exc:
             self._error(str(exc), 400)
         except Exception as exc:
@@ -852,10 +950,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, project_root: Path = PROJECT_ROOT) -> None:
+    normalized_host = str(host or "127.0.0.1").strip().lower()
+    if normalized_host not in ALLOWED_LOCAL_HOSTS:
+        raise ValueError(f"出于本地安全边界限制，工作台仅允许绑定回环地址（{', '.join(sorted(ALLOWED_LOCAL_HOSTS))}），拒绝 --host={host}")
     app = AdvisorWebApp(project_root)
-    server = ThreadingHTTPServer((host, port), AdvisorRequestHandler)
+    server = ThreadingHTTPServer((normalized_host, port), AdvisorRequestHandler)
     server.app = app  # type: ignore[attr-defined]
-    print(f"椒盐研究工作台已启动: http://{host}:{port}")
+    print(f"椒盐研究工作台已启动: http://{normalized_host}:{port}")
     print("按 Ctrl+C 停止。API Key 保存在 macOS Keychain，不写入 SQLite。")
     try:
         server.serve_forever()
@@ -866,8 +967,13 @@ def run(host: str = "127.0.0.1", port: int = 8765, project_root: Path = PROJECT_
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="椒盐研究本地工作台")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser = argparse.ArgumentParser(description="椒盐研究本地工作台（仅支持本机回环绑定）")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        choices=sorted(ALLOWED_LOCAL_HOSTS),
+        help="仅支持本地回环地址（127.0.0.1 / localhost / ::1）",
+    )
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     run(args.host, args.port)

@@ -19,6 +19,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
+import yaml
 
 from advisor.connectors.research_mcp import MCPError, ResearchMCP, discover
 from advisor.web.data_freshness import (
@@ -27,8 +28,11 @@ from advisor.web.data_freshness import (
     can_reuse_tier1_a_share,
     can_reuse_tier2_daily_release,
     can_reuse_tier3_overseas,
+    expected_tier2_date,
+    is_stale_reuse_reason,
     normalize_refresh_mode,
     shanghai_now,
+    validate_fresh_tier2_date,
 )
 
 CORE_INDICES: tuple[tuple[str, str, str], ...] = (
@@ -53,6 +57,41 @@ _MACRO_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _MACRO_FORCE_COOLDOWN_SECONDS = 15.0
 _NEWS_DEBOUNCE_SECONDS = 30.0
 THERMOMETER_VERSION = "2.2"
+
+_DEFAULT_THRESHOLDS: dict[str, Any] = {
+    "version": "2.2.0",
+    "freshness_multipliers": {"fresh": 1.0, "stale": 0.5, "cached_fallback": 0.5},
+    "broad_macro": {
+        "degraded_coverage_threshold": 0.50,
+        "weights": {"pboc_omo": 0.25, "cn10y": 0.20, "us10y": 0.20, "vix": 0.20, "usdcny": 0.15},
+        "regimes": {"loose_min": 68.0, "neutral_min": 52.0, "tight_min": 38.0},
+        "omo_validation": {"min_rate_pct": 0.5, "max_rate_pct": 5.0, "max_abs_yi": 50000.0},
+    },
+    "market_sentiment": {
+        "degraded_coverage_threshold": 0.50,
+        "weights": {"turnover": 0.25, "limit_ratio": 0.25, "seal_rate": 0.20, "max_ladder": 0.15, "margin_net_buy": 0.15},
+        "regimes": {"ice_max": 25.0, "cold_max": 45.0, "warm_max": 68.0, "hot_max": 82.0},
+    },
+}
+
+
+def load_thermometer_thresholds(project_root: Path | None = None) -> dict[str, Any]:
+    root = Path(project_root) if project_root else Path(__file__).resolve().parents[3]
+    cfg_path = root / "config" / "thermometer_thresholds.yaml"
+    if cfg_path.is_file():
+        try:
+            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged = copy.deepcopy(_DEFAULT_THRESHOLDS)
+                for k, v in loaded.items():
+                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k].update(v)
+                    else:
+                        merged[k] = v
+                return merged
+        except Exception:
+            pass
+    return copy.deepcopy(_DEFAULT_THRESHOLDS)
 
 
 def _to_float(value: Any) -> float | None:
@@ -227,10 +266,25 @@ def _fetch_margin_rzrq() -> dict[str, Any]:
     }
 
 
-def _parse_pboc_omo_text(title: str, content: str, date_str: str) -> dict[str, Any] | None:
+def _parse_pboc_omo_text(
+    title: str,
+    content: str,
+    date_str: str,
+    *,
+    now: datetime | str | None = None,
+    require_current_date: bool = False,
+    min_rate_pct: float = 0.5,
+    max_rate_pct: float = 5.0,
+    max_abs_yi: float = 50000.0,
+) -> dict[str, Any] | None:
     text = re.sub(r"<[^>]+>", "", f"{title} {content}")
     if "逆回购" not in text:
         return None
+    parsed_date_str = str(date_str or "").strip()[:10]
+    date_check = validate_fresh_tier2_date(parsed_date_str, "pboc_omo", now)
+    if require_current_date and not date_check["fresh"]:
+        return None
+
     # Extract injection (投放/开展...亿元), maturity (到期...亿元), net (净投放/净回笼...亿元)
     inj_m = re.search(r"(?:开展|进行)[^。；，]{0,20}?(\d+(?:\.\d+)?)\s*亿元[^。；，]{0,12}?逆回购", text)
     mat_m = re.search(r"(\d+(?:\.\d+)?)\s*亿元[^。；，]{0,12}?逆回购到期", text)
@@ -249,18 +303,32 @@ def _parse_pboc_omo_text(title: str, content: str, date_str: str) -> dict[str, A
         return None
     if inj is not None and net is not None and mat is None:
         mat = round(inj - net, 2)
+
+    # Sanity-check extracted figures against plausible PBOC OMO ranges
+    for v in (inj, mat, net):
+        if v is not None and abs(v) > max_abs_yi:
+            return None
+    rate_val: float | None = None
+    if rate_m:
+        cand_rate = float(rate_m.group(1))
+        if min_rate_pct <= cand_rate <= max_rate_pct:
+            rate_val = cand_rate
+
     return {
-        "date": str(date_str or "")[:10],
+        "date": parsed_date_str,
         "injection_yi": round(inj, 2) if inj is not None else None,
         "maturity_yi": round(mat, 2) if mat is not None else None,
         "net_injection_yi": round(net, 2) if net is not None else None,
-        "rate_pct": float(rate_m.group(1)) if rate_m else None,
+        "rate_pct": rate_val,
+        "auto_parsed": True,
+        "stale": not date_check["fresh"],
+        "stale_reason": "" if date_check["fresh"] else date_check["reason"],
         "headline": re.sub(r"<[^>]+>", "", title)[:90],
-        "source": "央行公开市场逆回购公告（东财资讯解析）",
+        "source": "央行公开市场逆回购（自动解析，供核验）",
     }
 
 
-def _fetch_pboc_omo_auto() -> dict[str, Any] | None:
+def _fetch_pboc_omo_auto(*, now: datetime | str | None = None) -> dict[str, Any] | None:
     raw = _http_get_text(
         "https://search-api-web.eastmoney.com/search/jsonp",
         params={
@@ -284,17 +352,24 @@ def _fetch_pboc_omo_auto() -> dict[str, Any] | None:
     try:
         j = json.loads(raw[raw.find("(") + 1 : raw.rfind(")")])
         arts = (j.get("result") or {}).get("cmsArticleWebOld") or []
+        best_stale: dict[str, Any] | None = None
         for art in arts:
             parsed = _parse_pboc_omo_text(
                 str(art.get("title") or ""),
                 str(art.get("content") or ""),
                 str(art.get("date") or ""),
+                now=now,
+                require_current_date=False,
             )
-            if parsed:
+            if not parsed:
+                continue
+            if not parsed.get("stale"):
                 return parsed
+            if best_stale is None:
+                best_stale = parsed
+        return best_stale
     except Exception:
         return None
-    return None
 
 
 def _fetch_policy_news(project_root: Path | None = None) -> list[dict[str, Any]]:
@@ -696,26 +771,41 @@ def _fetch_macro_thermometer_tiered(
             pboc_omo = f_omo.result()
         policy_news = f_news.result() or []
 
-    # Reconcile Bonds
+    # Reconcile Bonds (validate date window on both fresh fetch and cache reuse)
     if not need_bonds:
         bonds = copy.deepcopy(prev_bonds)
         bonds.pop("cached_fallback", None)
+        b_chk = validate_fresh_tier2_date(bonds.get("date"), "bonds", current_dt)
+        b_stale = (not b_chk["fresh"]) or is_stale_reuse_reason(bonds_reason)
+        bonds["stale"] = b_stale
+        if b_stale:
+            bonds["stale_reason"] = b_chk["reason"]
         sources.append("东方财富中美国债（日频缓存）")
-        _record_audit("bonds", "中美国债收益率", "Tier 2", "reused", bonds_reason, prev_bonds_ts)
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "stale" if b_stale else "reused", b_chk["reason"] if b_stale else bonds_reason, prev_bonds_ts)
     elif bonds:
+        b_chk = validate_fresh_tier2_date(bonds.get("date"), "bonds", current_dt)
+        bonds["stale"] = not b_chk["fresh"]
+        if bonds["stale"]:
+            bonds["stale_reason"] = b_chk["reason"]
         sources.append("东方财富中美国债")
-        _record_audit("bonds", "中美国债收益率", "Tier 2", "fetched", bonds_reason, fetched_at)
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "stale" if bonds["stale"] else "fetched", b_chk["reason"] if bonds["stale"] else bonds_reason, fetched_at)
     elif prev_bonds:
-        bonds = {**copy.deepcopy(prev_bonds), "cached_fallback": True}
-        _record_audit("bonds", "中美国债收益率", "Tier 2", "fallback", "拉取失败，回退历史缓存", prev_bonds_ts)
+        bonds = {**copy.deepcopy(prev_bonds), "cached_fallback": True, "stale": True}
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "fallback", f"拉取失败，回退历史缓存（数据日 {prev_bonds.get('date') or '--'}）", prev_bonds_ts)
     else:
         _record_audit("bonds", "中美国债收益率", "Tier 2", "missing", "未获取到国债数据", "")
 
     # Reconcile Global Anchors
+    global_stale_reuse = False
     if not need_global:
         global_anchors = copy.deepcopy(prev_global)
+        global_stale_reuse = is_stale_reuse_reason(global_reason)
+        if global_stale_reuse:
+            for k in ("vix", "dxy", "usdcny", "us10y_yf"):
+                if isinstance(global_anchors.get(k), dict):
+                    global_anchors[k]["stale"] = True
         sources.append("海外定价锚（时段缓存）")
-        _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "reused", global_reason, prev_global_ts)
+        _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "stale" if global_stale_reuse else "reused", global_reason, prev_global_ts)
     else:
         fetched_any_global = bool(global_anchors)
         for k in ("vix", "dxy", "usdcny", "us10y_yf"):
@@ -733,21 +823,32 @@ def _fetch_macro_thermometer_tiered(
     # Cross-fill US10Y if bond API missed it
     if bonds.get("us10y") is None and (global_anchors.get("us10y_yf") or {}).get("value") is not None:
         bonds["us10y"] = global_anchors["us10y_yf"]["value"]
+        if (global_anchors.get("us10y_yf") or {}).get("cached_fallback"):
+            bonds["us10y_cached_fallback"] = True
         if bonds.get("cn10y") is not None:
             bonds["cn_us_spread_bp"] = round((bonds["cn10y"] - bonds["us10y"]) * 100, 1)
 
-    # Reconcile Margin
+    # Reconcile Margin (validate date window on both fresh fetch and cache reuse)
     if not need_margin:
         margin = copy.deepcopy(prev_margin)
         margin.pop("cached_fallback", None)
+        m_chk = validate_fresh_tier2_date(margin.get("date"), "margin", current_dt)
+        m_stale = (not m_chk["fresh"]) or is_stale_reuse_reason(margin_reason)
+        margin["stale"] = m_stale
+        if m_stale:
+            margin["stale_reason"] = m_chk["reason"]
         sources.append("东方财富两融（日频缓存）")
-        _record_audit("margin", "全市场两融余额", "Tier 2", "reused", margin_reason, prev_margin_ts)
+        _record_audit("margin", "全市场两融余额", "Tier 2", "stale" if m_stale else "reused", m_chk["reason"] if m_stale else margin_reason, prev_margin_ts)
     elif margin:
+        m_chk = validate_fresh_tier2_date(margin.get("date"), "margin", current_dt)
+        margin["stale"] = not m_chk["fresh"]
+        if margin["stale"]:
+            margin["stale_reason"] = m_chk["reason"]
         sources.append("东方财富两融")
-        _record_audit("margin", "全市场两融余额", "Tier 2", "fetched", margin_reason, fetched_at)
+        _record_audit("margin", "全市场两融余额", "Tier 2", "stale" if margin["stale"] else "fetched", m_chk["reason"] if margin["stale"] else margin_reason, fetched_at)
     elif prev_margin:
-        margin = {**copy.deepcopy(prev_margin), "cached_fallback": True}
-        _record_audit("margin", "全市场两融余额", "Tier 2", "fallback", "拉取失败，回退历史缓存", prev_margin_ts)
+        margin = {**copy.deepcopy(prev_margin), "cached_fallback": True, "stale": True}
+        _record_audit("margin", "全市场两融余额", "Tier 2", "fallback", f"拉取失败，回退历史缓存（数据日 {prev_margin.get('date') or '--'}）", prev_margin_ts)
     else:
         _record_audit("margin", "全市场两融余额", "Tier 2", "missing", "未获取到两融数据", "")
 
@@ -755,20 +856,33 @@ def _fetch_macro_thermometer_tiered(
     if not need_omo and best_cached_omo:
         pboc_omo = copy.deepcopy(best_cached_omo)
         pboc_omo.pop("cached_fallback", None)
+        o_chk = validate_fresh_tier2_date(pboc_omo.get("date"), "pboc_omo", current_dt)
+        o_stale = (not o_chk["fresh"]) or is_stale_reuse_reason(omo_reason)
+        pboc_omo["stale"] = o_stale
+        if o_stale:
+            pboc_omo["stale_reason"] = o_chk["reason"]
         sources.append("央行 OMO 逆回购（当日复用）")
-        _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "reused", omo_reason, prev_omo_ts or fetched_at)
+        _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "stale" if o_stale else "reused", o_chk["reason"] if o_stale else omo_reason, prev_omo_ts or fetched_at)
     else:
         if manual_omo and (not pboc_omo or str(manual_omo.get("date") or "") >= str(pboc_omo.get("date") or "")):
             pboc_omo = copy.deepcopy(manual_omo)
+            o_chk = validate_fresh_tier2_date(pboc_omo.get("date"), "pboc_omo", current_dt)
+            pboc_omo["stale"] = not o_chk["fresh"]
+            if pboc_omo["stale"]:
+                pboc_omo["stale_reason"] = o_chk["reason"]
             sources.append("央行 OMO 逆回购（手动校准）")
-            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "reused", "采用用户手动校准值", fetched_at)
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "stale" if pboc_omo["stale"] else "reused", o_chk["reason"] if pboc_omo["stale"] else "采用用户手动校准值", fetched_at)
         elif pboc_omo:
-            sources.append("央行 OMO 逆回购")
-            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "fetched", omo_reason, fetched_at)
+            o_chk = validate_fresh_tier2_date(pboc_omo.get("date"), "pboc_omo", current_dt)
+            pboc_omo["stale"] = not o_chk["fresh"]
+            if pboc_omo["stale"]:
+                pboc_omo["stale_reason"] = o_chk["reason"]
+            sources.append("央行 OMO 逆回购（自动解析，供核验）")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "stale" if pboc_omo["stale"] else "fetched", o_chk["reason"] if pboc_omo["stale"] else omo_reason, fetched_at)
         elif prev_omo and prev_omo.get("net_injection_yi") is not None:
-            pboc_omo = {**copy.deepcopy(prev_omo), "cached_fallback": True}
-            sources.append("央行 OMO 逆回购")
-            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "fallback", "当日暂未抓到，回退最近一期", prev_omo_ts)
+            pboc_omo = {**copy.deepcopy(prev_omo), "cached_fallback": True, "stale": True}
+            sources.append("央行 OMO 逆回购（缓存回退）")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "fallback", f"当日暂未抓到，回退历史缓存（数据日 {prev_omo.get('date') or '--'}）", prev_omo_ts)
         else:
             pboc_omo = {
                 "date": "",
@@ -793,148 +907,299 @@ def _fetch_macro_thermometer_tiered(
         _record_audit("policy_news", "央行/政策实时快讯", "Tier 0", "missing", "未拉取到政策快讯", "")
 
     # --- C. Transparent Scoring: Thermometer 1 (Broad Macro & Liquidity) ---
+    thresholds = load_thermometer_thresholds(project_root)
+    mult_cfg = thresholds.get("freshness_multipliers") or {"fresh": 1.0, "stale": 0.5, "cached_fallback": 0.5}
+    bm_cfg = thresholds.get("broad_macro") or {}
+    bm_weights = bm_cfg.get("weights") or {}
+    bm_regimes = bm_cfg.get("regimes") or {}
+    ms_cfg = thresholds.get("market_sentiment") or {}
+    ms_weights = ms_cfg.get("weights") or {}
+    ms_regimes = ms_cfg.get("regimes") or {}
+
     macro_components: list[dict[str, Any]] = []
+    macro_fallback_components: list[str] = []
+    macro_stale_components: list[str] = []
     macro_weighted_sum = 0.0
     macro_weight_total = 0.0
+    macro_effective_coverage = 0.0
 
-    def _add_macro_comp(name: str, display: str, score: float, weight: float, source: str, note: str) -> None:
-        nonlocal macro_weighted_sum, macro_weight_total
+    def _add_macro_comp(
+        name: str,
+        display: str,
+        score: float,
+        weight: float,
+        source: str,
+        note: str,
+        *,
+        is_fallback: bool = False,
+        is_stale: bool = False,
+        data_date: str = "",
+    ) -> None:
+        nonlocal macro_weighted_sum, macro_weight_total, macro_effective_coverage
         s_clamped = round(max(5.0, min(95.0, score)), 1)
-        macro_components.append({"name": name, "value": display, "score": s_clamped, "weight": weight, "source": source, "note": note})
-        macro_weighted_sum += s_clamped * weight
-        macro_weight_total += weight
+        if is_fallback:
+            status_tag = "cached_fallback"
+            mult = float(mult_cfg.get("cached_fallback", 0.5))
+            macro_fallback_components.append(name)
+            suffix = f" [缓存回退·数据日 {data_date or '--'}，权重折减至 {int(mult * 100)}%]"
+        elif is_stale:
+            status_tag = "stale"
+            mult = float(mult_cfg.get("stale", 0.5))
+            macro_stale_components.append(name)
+            suffix = f" [数据滞后·数据日 {data_date or '--'}，权重折减至 {int(mult * 100)}%]"
+        else:
+            status_tag = "fresh"
+            mult = float(mult_cfg.get("fresh", 1.0))
+            suffix = ""
+        eff_weight = round(weight * mult, 4)
+        macro_components.append({
+            "name": name,
+            "value": display,
+            "score": s_clamped,
+            "weight": eff_weight,
+            "base_weight": weight,
+            "freshness": status_tag,
+            "data_date": data_date,
+            "source": source,
+            "note": f"{note}{suffix}",
+        })
+        macro_weighted_sum += s_clamped * eff_weight
+        macro_weight_total += eff_weight
+        macro_effective_coverage += eff_weight
 
     net_omo = _to_float(pboc_omo.get("net_injection_yi"))
     if net_omo is not None:
-        # +5000亿 -> 85分，0 -> 55分，-5000亿 -> 25分
         omo_score = 55.0 + (net_omo / 5000.0) * 30.0
+        auto_tag = "（自动解析，供核验）" if pboc_omo.get("auto_parsed") else ""
         _add_macro_comp(
             "央行逆回购净投放",
             f"{'+' if net_omo > 0 else ''}{net_omo:.0f} 亿",
-            omo_score, 0.25, pboc_omo.get("source") or "央行 OMO",
-            f"投放 {pboc_omo.get('injection_yi') if pboc_omo.get('injection_yi') is not None else '--'} 亿 / 到期 {pboc_omo.get('maturity_yi') if pboc_omo.get('maturity_yi') is not None else '--'} 亿",
+            omo_score,
+            float(bm_weights.get("pboc_omo", 0.25)),
+            pboc_omo.get("source") or "央行 OMO",
+            f"投放 {pboc_omo.get('injection_yi') if pboc_omo.get('injection_yi') is not None else '--'} 亿 / 到期 {pboc_omo.get('maturity_yi') if pboc_omo.get('maturity_yi') is not None else '--'} 亿{auto_tag}",
+            is_fallback=bool(pboc_omo.get("cached_fallback")),
+            is_stale=bool(pboc_omo.get("stale")),
+            data_date=str(pboc_omo.get("date") or ""),
         )
 
     cn10y = _to_float(bonds.get("cn10y"))
     if cn10y is not None:
-        # 国内利率越低，流动性越偏宽松（1.5% -> ~75分，2.5% -> ~50分，3.5% -> ~25分）
         cn_score = 50.0 + (2.5 - cn10y) * 25.0
-        _add_macro_comp("中国 10Y 国债收益率", f"{cn10y:.2f}%", cn_score, 0.20, bonds.get("source") or "中债", "利率偏低代表国内货币环境偏宽松")
+        _add_macro_comp(
+            "中国 10Y 国债收益率",
+            f"{cn10y:.2f}%",
+            cn_score,
+            float(bm_weights.get("cn10y", 0.20)),
+            bonds.get("source") or "中债",
+            "利率偏低代表国内货币环境偏宽松",
+            is_fallback=bool(bonds.get("cached_fallback")),
+            is_stale=bool(bonds.get("stale")),
+            data_date=str(bonds.get("date") or ""),
+        )
 
     us10y = _to_float(bonds.get("us10y"))
     if us10y is not None:
-        # 美债越高，对全球风险资产估值压制越强（3.5% -> 75分，4.3% -> 55分，5.0% -> 32分）
         us_score = 65.0 - (us10y - 3.8) * 25.0
-        _add_macro_comp("美国 10Y 美债收益率", f"{us10y:.2f}%", us_score, 0.20, "中美国债/Yahoo", "全球无风险估值锚，高位压制成长股折现率")
+        _add_macro_comp(
+            "美国 10Y 美债收益率",
+            f"{us10y:.2f}%",
+            us_score,
+            float(bm_weights.get("us10y", 0.20)),
+            "中美国债/Yahoo",
+            "全球无风险估值锚，高位压制成长股折现率",
+            is_fallback=bool(bonds.get("cached_fallback") or bonds.get("us10y_cached_fallback")),
+            is_stale=bool(bonds.get("stale")),
+            data_date=str(bonds.get("date") or ""),
+        )
 
-    vix_val = _to_float((global_anchors.get("vix") or {}).get("value"))
+    vix_obj = global_anchors.get("vix") or {}
+    vix_val = _to_float(vix_obj.get("value"))
     if vix_val is not None:
-        # VIX 12 -> 80分，18 -> 60分，25 -> 35分，35+ -> 15分
         vix_score = 82.0 - (vix_val - 12.0) * 2.7
-        _add_macro_comp("VIX 恐慌指数", f"{vix_val:.2f}", vix_score, 0.20, "CBOE / Yahoo", "<15 乐观，15–20 正常，>25 海外恐慌")
+        _add_macro_comp(
+            "VIX 恐慌指数",
+            f"{vix_val:.2f}",
+            vix_score,
+            float(bm_weights.get("vix", 0.20)),
+            "CBOE / Yahoo",
+            "<15 乐观，15–20 正常，>25 海外恐慌",
+            is_fallback=bool(vix_obj.get("cached_fallback")),
+            is_stale=bool(vix_obj.get("stale") or global_stale_reuse),
+            data_date=str(vix_obj.get("date") or ""),
+        )
 
-    cny_val = _to_float((global_anchors.get("usdcny") or {}).get("value"))
+    cny_obj = global_anchors.get("usdcny") or {}
+    cny_val = _to_float(cny_obj.get("value"))
     if cny_val is not None:
-        # 汇率升值（数值变小）利好外资回流（6.7 -> 75分，7.1 -> 55分，7.35 -> 35分）
         cny_score = 55.0 + (7.10 - cny_val) * 60.0
-        _add_macro_comp("美元兑人民币", f"{cny_val:.3f}", cny_score, 0.15, "Yahoo Finance", "人民币企稳升值利好北向与港股流动性")
+        _add_macro_comp(
+            "美元兑人民币",
+            f"{cny_val:.3f}",
+            cny_score,
+            float(bm_weights.get("usdcny", 0.15)),
+            "Yahoo Finance",
+            "人民币企稳升值利好北向与港股流动性",
+            is_fallback=bool(cny_obj.get("cached_fallback")),
+            is_stale=bool(cny_obj.get("stale") or global_stale_reuse),
+            data_date=str(cny_obj.get("date") or ""),
+        )
 
     macro_expected_names = ("央行逆回购净投放", "中国 10Y 国债收益率", "美国 10Y 美债收益率", "VIX 恐慌指数", "美元兑人民币")
     present_macro_names = {c["name"] for c in macro_components}
     macro_missing = [n for n in macro_expected_names if n not in present_macro_names]
-    macro_coverage = round(min(1.0, macro_weight_total), 2)
-    macro_degraded = macro_coverage < 0.50
+    macro_missing.extend(f"{n}(缓存回退)" for n in macro_fallback_components)
+    macro_coverage = round(min(1.0, macro_effective_coverage), 2)
+    macro_degraded = macro_coverage < float(bm_cfg.get("degraded_coverage_threshold", 0.50))
 
     broad_macro_score = round(macro_weighted_sum / macro_weight_total, 1) if macro_weight_total > 0 else None
     if broad_macro_score is None:
         macro_regime = "数据不足"
-    elif broad_macro_score >= 68:
+    elif broad_macro_score >= float(bm_regimes.get("loose_min", 68.0)):
         macro_regime = "宏观流动性偏宽松"
-    elif broad_macro_score >= 52:
+    elif broad_macro_score >= float(bm_regimes.get("neutral_min", 52.0)):
         macro_regime = "宏观中性偏暖（外紧内松）" if (us10y and us10y >= 4.5 and cn10y and cn10y <= 2.0) else "宏观中性平衡"
-    elif broad_macro_score >= 38:
+    elif broad_macro_score >= float(bm_regimes.get("tight_min", 38.0)):
         macro_regime = "宏观偏紧 · 估值承压"
     else:
         macro_regime = "外部恐慌 / 流动性收紧警示"
     if macro_degraded and broad_macro_score is not None:
-        macro_regime = f"{macro_regime}（覆盖度 {int(macro_coverage * 100)}% 不足，仅供参考）"
+        macro_regime = f"{macro_regime}（有效覆盖度 {int(macro_coverage * 100)}% 不足，仅供参考）"
+    elif (macro_fallback_components or macro_stale_components) and broad_macro_score is not None:
+        macro_regime = f"{macro_regime}（含缓存回退/滞后降权项）"
 
     # --- D. Transparent Scoring: Thermometer 2 (A-Share Market Sentiment, THS/EM style) ---
     sent_components: list[dict[str, Any]] = []
+    sent_fallback_components: list[str] = []
+    sent_stale_components: list[str] = []
     sent_weighted_sum = 0.0
     sent_weight_total = 0.0
+    sent_effective_coverage = 0.0
     hist_turnovers = [_to_float(r["payload"].get("total_turnover_yi")) for r in history_rows]
     hist_seals = [_to_float((r["payload"].get("sentiment") or {}).get("seal_rate_pct")) for r in history_rows]
+    a_share_stale = (reuse_idx and is_stale_reuse_reason(idx_reason)) or (reuse_sent and is_stale_reuse_reason(sent_reason))
 
-    def _add_sent_comp(name: str, display: str, score: float, weight: float, source: str, note: str) -> None:
-        nonlocal sent_weighted_sum, sent_weight_total
+    def _add_sent_comp(
+        name: str,
+        display: str,
+        score: float,
+        weight: float,
+        source: str,
+        note: str,
+        *,
+        is_fallback: bool = False,
+        is_stale: bool = False,
+        data_date: str = "",
+        count_in_coverage: bool = True,
+    ) -> None:
+        nonlocal sent_weighted_sum, sent_weight_total, sent_effective_coverage
         s_clamped = round(max(5.0, min(95.0, score)), 1)
-        sent_components.append({"name": name, "value": display, "score": s_clamped, "weight": weight, "source": source, "note": note})
-        sent_weighted_sum += s_clamped * weight
-        sent_weight_total += weight
+        if is_fallback:
+            status_tag = "cached_fallback"
+            mult = float(mult_cfg.get("cached_fallback", 0.5))
+            sent_fallback_components.append(name)
+            suffix = f" [缓存回退·数据日 {data_date or '--'}，权重折减至 {int(mult * 100)}%]"
+        elif is_stale:
+            status_tag = "stale"
+            mult = float(mult_cfg.get("stale", 0.5))
+            sent_stale_components.append(name)
+            suffix = f" [数据滞后·数据日 {data_date or '--'}，权重折减至 {int(mult * 100)}%]"
+        else:
+            status_tag = "fresh"
+            mult = float(mult_cfg.get("fresh", 1.0))
+            suffix = ""
+        eff_weight = round(weight * mult, 4)
+        sent_components.append({
+            "name": name,
+            "value": display,
+            "score": s_clamped,
+            "weight": eff_weight,
+            "base_weight": weight,
+            "freshness": status_tag,
+            "data_date": data_date,
+            "source": source,
+            "note": f"{note}{suffix}",
+        })
+        sent_weighted_sum += s_clamped * eff_weight
+        sent_weight_total += eff_weight
+        if count_in_coverage:
+            sent_effective_coverage += eff_weight
 
     if total_turnover_yi is not None:
         pct_s, n_days = _percentile_score(total_turnover_yi, [v for v in hist_turnovers if v is not None])
         vol_score = pct_s if pct_s is not None else max(15.0, min(92.0, 20.0 + (total_turnover_yi - 6000.0) / 14000.0 * 65.0))
         note = f"历史 {n_days} 日滚动分位" if pct_s is not None else f"基准映射（历史已累积 {n_days} 天，满 10 天自动切滚动分位）"
-        _add_sent_comp("全 A 两市成交额", f"{total_turnover_yi:,.0f} 亿", vol_score, 0.25, "同花顺指数 MCP", note)
+        _add_sent_comp("全 A 两市成交额", f"{total_turnover_yi:,.0f} 亿", vol_score, float(ms_weights.get("turnover", 0.25)), "同花顺指数 MCP", note, is_stale=a_share_stale)
 
     if sentiment["limit_up_count"] is not None and sentiment["limit_down_count"] is not None:
         lu_n, ld_n = sentiment["limit_up_count"], sentiment["limit_down_count"]
         ratio_score = lu_n / max(1, lu_n + ld_n) * 100.0
-        _add_sent_comp("涨跌停广度比", f"{lu_n} 涨 / {ld_n} 跌", ratio_score, 0.25, "同花顺 A股 MCP", "涨停占涨跌停总数比例，反映短线赚钱效应")
+        _add_sent_comp("涨跌停广度比", f"{lu_n} 涨 / {ld_n} 跌", ratio_score, float(ms_weights.get("limit_ratio", 0.25)), "同花顺 A股 MCP", "涨停占涨跌停总数比例，反映短线赚钱效应", is_stale=a_share_stale)
 
     if sentiment["seal_rate_pct"] is not None:
         pct_seal, n_days = _percentile_score(sentiment["seal_rate_pct"], [v for v in hist_seals if v is not None])
         seal_score = pct_seal if pct_seal is not None else float(sentiment["seal_rate_pct"])
-        _add_sent_comp("涨停封板率", f"{sentiment['seal_rate_pct']}%", seal_score, 0.20, "同花顺 A股 MCP", f"炸板 {sentiment.get('limit_break_count') or 0} 家")
+        _add_sent_comp("涨停封板率", f"{sentiment['seal_rate_pct']}%", seal_score, float(ms_weights.get("seal_rate", 0.20)), "同花顺 A股 MCP", f"炸板 {sentiment.get('limit_break_count') or 0} 家", is_stale=a_share_stale)
 
     if sentiment.get("max_ladder") is not None:
         lad = int(sentiment["max_ladder"])
         lad_score = min(95.0, max(15.0, lad * 13.0))
-        _add_sent_comp("最高连板高度", f"{lad} 连板", lad_score, 0.15, "同花顺连板天梯", "反映活跃资金接力高度与风险偏好")
+        _add_sent_comp("最高连板高度", f"{lad} 连板", lad_score, float(ms_weights.get("max_ladder", 0.15)), "同花顺连板天梯", "反映活跃资金接力高度与风险偏好", is_stale=a_share_stale)
 
     rz_net = _to_float(margin.get("net_buy_yi"))
     if rz_net is not None:
         rz_score = 50.0 + (rz_net / 120.0) * 35.0
-        _add_sent_comp("单日融资净买入", f"{'+' if rz_net > 0 else ''}{rz_net:.1f} 亿", rz_score, 0.15, "东方财富两融", f"两融总余额 {margin.get('total_balance_yi') or '--'} 亿")
+        _add_sent_comp(
+            "单日融资净买入",
+            f"{'+' if rz_net > 0 else ''}{rz_net:.1f} 亿",
+            rz_score,
+            float(ms_weights.get("margin_net_buy", 0.15)),
+            "东方财富两融",
+            f"两融总余额 {margin.get('total_balance_yi') or '--'} 亿",
+            is_fallback=bool(margin.get("cached_fallback")),
+            is_stale=bool(margin.get("stale")),
+            data_date=str(margin.get("date") or ""),
+        )
 
     hs300_chg = (by_code.get("000300.SH") or {}).get("change_pct")
     if hs300_chg is not None and not sent_components:
-        _add_sent_comp("沪深300涨跌", f"{hs300_chg:+.2f}%", 50.0 + hs300_chg * 14.0, 1.0, "同花顺指数 MCP", "基础兜底指标")
+        _add_sent_comp("沪深300涨跌", f"{hs300_chg:+.2f}%", 50.0 + hs300_chg * 14.0, 1.0, "同花顺指数 MCP", "基础兜底指标", count_in_coverage=False)
 
     sent_expected_names = ("全 A 两市成交额", "涨跌停广度比", "涨停封板率", "最高连板高度", "单日融资净买入")
     present_sent_names = {c["name"] for c in sent_components}
     sent_missing = [n for n in sent_expected_names if n not in present_sent_names]
-    sent_coverage = round(min(1.0, sum(c["weight"] for c in sent_components if c["name"] in sent_expected_names)), 2)
-    sent_degraded = sent_coverage < 0.50
+    sent_missing.extend(f"{n}(缓存回退)" for n in sent_fallback_components)
+    sent_coverage = round(min(1.0, sent_effective_coverage), 2)
+    sent_degraded = sent_coverage < float(ms_cfg.get("degraded_coverage_threshold", 0.50))
 
     sentiment_score = round(sent_weighted_sum / sent_weight_total, 1) if sent_weight_total > 0 else None
     if sentiment_score is None:
         sent_regime = "数据不足"
         style_hint = "等待市场情绪数据连接"
-    elif sentiment_score < 25:
+    elif sentiment_score < float(ms_regimes.get("ice_max", 25.0)):
         sent_regime = "情绪冰点区"
         style_hint = "逆向左侧性价比高 · 严控杀跌"
-    elif sentiment_score < 45:
+    elif sentiment_score < float(ms_regimes.get("cold_max", 45.0)):
         sent_regime = "偏冷谨慎"
         style_hint = "红利防御与低位优质股占优"
-    elif sentiment_score < 68:
+    elif sentiment_score < float(ms_regimes.get("warm_max", 68.0)):
         sent_regime = "温和偏暖"
         style_hint = "景气主线结构性进攻"
-    elif sentiment_score < 82:
+    elif sentiment_score < float(ms_regimes.get("hot_max", 82.0)):
         sent_regime = "情绪高涨"
         style_hint = "成长与弹性活跃 · 警惕追高拥挤"
     else:
         sent_regime = "情绪过热警示"
         style_hint = "防范短期高位分歧与获利回吐"
     if sent_degraded and sentiment_score is not None:
-        sent_regime = f"{sent_regime}（覆盖度 {int(sent_coverage * 100)}% 不足，仅供参考）"
+        sent_regime = f"{sent_regime}（有效覆盖度 {int(sent_coverage * 100)}% 不足，仅供参考）"
 
     reused_count = sum(1 for item in section_meta.values() if item["status"] == "reused")
     fetched_count = sum(1 for item in section_meta.values() if item["status"] == "fetched")
+    stale_count = sum(1 for item in section_meta.values() if item["status"] in {"stale", "fallback"})
     result = {
         "version": THERMOMETER_VERSION,
+        "threshold_version": str(thresholds.get("version") or "2.2.0"),
         "fetched_at": fetched_at,
         "sources": list(dict.fromkeys(sources)),
         "status": "loaded" if (indices_rows or bonds) else "partial",
@@ -944,6 +1209,7 @@ def _fetch_macro_thermometer_tiered(
             "market_phase": phase_info,
             "reused_count": reused_count,
             "fetched_count": fetched_count,
+            "stale_or_fallback_count": stale_count,
             "items": section_meta,
         },
         # Legacy top-level fields preserved for compatibility (now represent A-share sentiment)
@@ -965,6 +1231,8 @@ def _fetch_macro_thermometer_tiered(
             "coverage": macro_coverage,
             "degraded": macro_degraded,
             "missing_components": macro_missing,
+            "fallback_components": macro_fallback_components,
+            "stale_components": macro_stale_components,
             "pboc_omo": pboc_omo,
             "bonds": bonds,
             "global_anchors": global_anchors,
@@ -978,6 +1246,8 @@ def _fetch_macro_thermometer_tiered(
             "coverage": sent_coverage,
             "degraded": sent_degraded,
             "missing_components": sent_missing,
+            "fallback_components": sent_fallback_components,
+            "stale_components": sent_stale_components,
             "history_days": len(history_rows),
             "margin": margin,
             "sentiment": sentiment,

@@ -180,7 +180,7 @@ def test_server_wires_report_generate_and_delete_routes():
 
     assert 'path == "/api/reports/generate"' in source
     assert 're.fullmatch(r"/api/reports/(\\d+)", path)' in source
-    assert 'self.app.run_research_sync("premarket", body)' in source
+    assert 'self.app.start_and_wait_research_run("premarket", body)' in source
     assert "self.app.reports.delete" in source
 
 

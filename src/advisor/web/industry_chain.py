@@ -255,27 +255,32 @@ class IndustryChainService:
                         f"  - [{dlabel}｜{ev.get('published_at','')}] ({ev.get('source','')}) {ev.get('title','')} — {str(ev.get('summary') or '')[:140]}"
                     )
 
-        # 6. Explicit Data Availability Audit
+        # 6. Explicit Data Availability & Source Provenance Audit (honest verification tiering)
         loaded_fields = []
+        backfilled_names = [f"{c.get('name')}({c.get('code')})" for c in companies if c.get("backfilled")]
         if companies:
-            loaded_fields.append(f"A股{len(companies)}家龙头精确股价/总市值/PE-TTM/PB/营收与净利增速/毛利率/净利率/ROE/主力资金")
+            loaded_fields.append(f"A股{len(companies)}家龙头股价/总市值/PE-TTM/PB/财务快照（东方财富/腾讯三方行情接口，未经公告原件逐项复核）")
         if trends:
-            loaded_fields.append(f"前{len(trends)}家核心龙头近3年+近4期毛利率/净现比/盈利周期趋势")
+            loaded_fields.append(f"前{len(trends)}家核心龙头近3年+近4期毛利率/净现比趋势（东方财富F10汇总，供参考）")
         if ovs_items:
-            loaded_fields.append(f"海外{len(ovs_items)}项对标收盘价与涨跌幅")
+            loaded_fields.append(f"海外{len(ovs_items)}项对标收盘价与涨跌幅（公开行情直连）")
         if rep_items:
-            loaded_fields.append(f"近90天{len(rep_items)}篇券商研报（含{len(fulltext_reps)}篇正文核心精读与一致预期）")
+            loaded_fields.append(f"近90天{len(rep_items)}篇券商研报（含{len(fulltext_reps)}篇正文核心精读，属卖方观点/预测）")
         if news_items:
-            loaded_fields.append(f"近30天{len(news_items)}条实时产业新闻")
+            loaded_fields.append(f"近30天{len(news_items)}条实时产业新闻（公开资讯）")
         if gap_enr.get("pass2_added_count"):
-            loaded_fields.append(f"Pass 2 定向补搜新增{gap_enr['pass2_added_count']}条高相关证据")
+            loaded_fields.append(f"Pass 2 定向补搜新增{gap_enr['pass2_added_count']}条公开资讯")
         rem_gaps = gap_enr.get("remaining_gaps") or []
         lines.extend([
             "",
-            "#### 数据完整度硬约束",
-            f"- **已核实精确硬数据**：{'；'.join(loaded_fields) if loaded_fields else '见下方原始快照'}。",
+            "#### 数据完整度与可信度分级约束",
+            f"- **已采集公开接口/三方数据**：{'；'.join(loaded_fields) if loaded_fields else '见下方原始快照'}。",
+            *(
+                [f"- **Pass 2 三重校验补全标的**：{'、'.join(backfilled_names)}（经代码+名称+赛道文共现校验纳入，须在报告中注明为二阶段补全并复核主营业务占比）。"]
+                if backfilled_names else []
+            ),
             f"- **经二轮补搜仍偏薄的公开维度**：{'、'.join(rem_gaps) if rem_gaps else '核心维度均已完成多源覆盖'}。",
-            "- **强制写作纪律**：凡上述表格、研报正文摘录、历史财务趋势与二轮补搜证据中已提供的数据，必须直接引用并标注来源与日期，**严禁误写为“不确定”**；仅对确实未公开披露的细颗粒度运营口径（如保密客户单价、单厂月度良率/排产）标明“未公开披露（需纪要/年报核实）”并给出可验证的估算区间。",
+            "- **强制写作纪律**：凡上述表格、研报正文摘录、历史财务趋势与二轮补搜证据中已提供的数据，必须直接引用并如实标注**来源通道、实际数据日期与可信度等级（公开行情/三方F10/卖方研报/公开资讯，不得夸大为“一级公告原件核验”）**，严禁把已有数字误写为“不确定”；仅对未公开披露的细颗粒度运营口径（如保密客户单价、单厂月度良率/排产）标明“未公开披露（需年报/纪要核实）”。",
         ])
         return "\n".join(lines)
 

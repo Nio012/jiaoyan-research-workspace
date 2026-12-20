@@ -1,0 +1,41 @@
+# Dual-Thermometer scoring thresholds & calibration record (versioned)
+version: "2.2.0"
+calibrated_at: "2026-12-21"
+calibration_note: "引入 cached_fallback/stale 覆盖度与权重折减因子，外置双温度计区间阈值"
+
+# Weight & coverage discount factors for non-fresh inputs
+freshness_multipliers:
+  fresh: 1.0
+  stale: 0.5          # 新拉或复用数据日期滞后于目标窗口
+  cached_fallback: 0.5  # 实时拉取失败回退历史缓存
+
+broad_macro:
+  degraded_coverage_threshold: 0.50
+  weights:
+    pboc_omo: 0.25
+    cn10y: 0.20
+    us10y: 0.20
+    vix: 0.20
+    usdcny: 0.15
+  regimes:
+    loose_min: 68.0
+    neutral_min: 52.0
+    tight_min: 38.0
+  omo_validation:
+    min_rate_pct: 0.5
+    max_rate_pct: 5.0
+    max_abs_yi: 50000.0
+
+market_sentiment:
+  degraded_coverage_threshold: 0.50
+  weights:
+    turnover: 0.25
+    limit_ratio: 0.25
+    seal_rate: 0.20
+    max_ladder: 0.15
+    margin_net_buy: 0.15
+  regimes:
+    ice_max: 25.0
+    cold_max: 45.0
+    warm_max: 68.0
+    hot_max: 82.0

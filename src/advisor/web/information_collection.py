@@ -12,7 +12,9 @@ from zoneinfo import ZoneInfo
 
 from advisor.analysis.eastmoney_rotation import load_mapping, parse_industry_tables, score_observation
 from advisor.connectors.free_market_data import (
+    _http_get_json,
     fetch_free_55_industry_rotation,
+    fetch_free_a_share_indexes,
     fetch_free_geopolitical_news,
     fetch_free_industry_chain_bundle,
     fetch_free_overseas_mapping,
@@ -25,6 +27,8 @@ from advisor.web.data_freshness import (
     can_reuse_tier1_a_share,
     can_reuse_tier3_overseas,
     can_reuse_tier4_low_freq,
+    is_stale_reuse_reason,
+    latest_cn_closed_trading_day,
     normalize_refresh_mode,
     shanghai_now,
 )
@@ -338,6 +342,9 @@ class AStockDataProvider:
             error = ""
         reuse_note = self._reused_sections.get(section)
         display_source = f"{source}（{reuse_note}）" if reuse_note else source
+        warnings = list(failed_children) if status == "loaded" else []
+        if reuse_note and is_stale_reuse_reason(reuse_note):
+            warnings.append(f"极速模式陈旧缓存复用：{reuse_note}")
         return {
             "status": status,
             "original_source": display_source,
@@ -346,7 +353,7 @@ class AStockDataProvider:
             "primary_source_verified": "否" if section != "market" else "不适用",
             "payload": payload or {},
             "error_message": error,
-            "validation_warnings": failed_children if status == "loaded" else [],
+            "validation_warnings": warnings,
         }
 
 
@@ -408,13 +415,92 @@ class EastmoneyResearchProvider:
         payload = {
             "engine": "free_market_data",
             "chain_name": bundle.get("chain_name"),
-            "date": bundle.get("date"),
-            "data_as_of": bundle.get("date"),
+            "date": section.get("data_as_of") or bundle.get("data_as_of") or bundle.get("date"),
+            "data_as_of": section.get("data_as_of") or bundle.get("data_as_of") or bundle.get("date"),
             "fetched_at": bundle.get("fetched_at"),
             "has_data": has_data,
             "data": section,
         }
         return payload, has_data, label
+
+    @staticmethod
+    def _extract_source_as_of(response: Any, *, tier: str, now: datetime) -> str:
+        """Extract genuine upstream data_as_of date; never forge weekend/holiday fetch date for market data."""
+        if isinstance(response, dict):
+            for key in ("data_as_of", "trade_date", "date"):
+                val = str(response.get(key) or "").strip()[:10]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+                    return val
+            inner = response.get("data")
+            if isinstance(inner, dict):
+                val = str(inner.get("data_as_of") or "").strip()[:10]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+                    return val
+                items = inner.get("items")
+                if isinstance(items, list):
+                    dates = [
+                        str((it.get("dates") or [None])[0] or it.get("date") or it.get("published_at") or "")[:10]
+                        for it in items if isinstance(it, dict)
+                    ]
+                    valid = [d for d in dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)]
+                    if valid:
+                        return max(valid)
+            tables = EastmoneyResearchProvider._tables(response)
+            for tb in tables:
+                head = ((tb.get("table") or {}).get("headName")) or []
+                if isinstance(head, list) and head:
+                    cand = str(head[0]).replace("(日)", "").strip()[:10]
+                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand):
+                        return cand
+        if tier == "tier0":
+            return now.date().isoformat()
+        return latest_cn_closed_trading_day(now).isoformat()
+
+    @staticmethod
+    def _extract_cached_leader_tickers(cached_resp: Any) -> list[str]:
+        if not isinstance(cached_resp, dict):
+            return []
+        companies: list[Any] = []
+        if cached_resp.get("engine") == "free_market_data" and isinstance(cached_resp.get("data"), dict):
+            companies = cached_resp["data"].get("companies") or []
+        elif isinstance(cached_resp.get("structured_leaders"), dict):
+            companies = cached_resp["structured_leaders"].get("companies") or []
+        out: list[str] = []
+        for c in companies[:3]:
+            if isinstance(c, dict):
+                m = re.search(r"(\d{6})", str(c.get("ticker") or c.get("code") or ""))
+                if m:
+                    out.append(m.group(1))
+        return out
+
+    def _has_new_leader_earnings_announcement(self, tickers: list[str], since_iso: str) -> bool:
+        """Check whether any top leader published a periodic/earnings announcement after cached_fetched_at."""
+        if not tickers or not since_iso:
+            return False
+        since_date = str(since_iso)[:10]
+        for ticker in tickers[:3]:
+            try:
+                data = _http_get_json(
+                    "https://np-anotice-stock.eastmoney.com/api/security/ann",
+                    params={
+                        "sr": -1,
+                        "page_size": 10,
+                        "page_index": 1,
+                        "ann_type": "A",
+                        "client_source": "web",
+                        "stock_list": ticker,
+                    },
+                    timeout=3.5,
+                    bypass_proxy=True,
+                )
+                for row in ((data.get("data") or {}).get("list")) or []:
+                    notice_date = str(row.get("notice_date") or "")[:10]
+                    title = str(row.get("title") or "")
+                    if notice_date >= since_date and any(kw in title for kw in EARNINGS_ANNOUNCEMENT_KEYWORDS):
+                        return True
+            except Exception:
+                continue
+        return False
 
     @staticmethod
     def _tables(response: dict[str, Any]) -> list[dict[str, Any]]:
@@ -610,22 +696,38 @@ class EastmoneyResearchProvider:
                 elif tier == "tier3":
                     ok, reason = can_reuse_tier3_overseas(cached["fetched_at"], current, continuous=False, refresh_mode=self.refresh_mode)
                 else:
-                    ok, reason = can_reuse_tier4_low_freq(cached["fetched_at"], current, refresh_mode=self.refresh_mode, max_age_hours=24.0)
+                    inv_ann = False
+                    if operation == "industry_constituents":
+                        leaders = self._extract_cached_leader_tickers(cached_resp)
+                        if leaders:
+                            inv_ann = self._has_new_leader_earnings_announcement(leaders, str(cached["fetched_at"]))
+                    ok, reason = can_reuse_tier4_low_freq(
+                        cached["fetched_at"],
+                        current,
+                        refresh_mode=self.refresh_mode,
+                        max_age_hours=24.0,
+                        invalidated_by_announcement=inv_ann,
+                    )
                 if ok:
                     cached_source = str(cached.get("source") or source)
-                    return self._result(
+                    real_as_of = str(cached.get("data_as_of") or self._extract_source_as_of(cached_resp, tier=tier, now=current))
+                    res = self._result(
                         {
                             "query": cached.get("query") or query,
                             "response": cached_resp,
                             "cached": True,
                             "cache_reason": reason,
-                            "data_as_of": cached.get("data_as_of") or str(cached["fetched_at"])[:10],
+                            "stale": is_stale_reuse_reason(reason),
+                            "data_as_of": real_as_of,
                         },
                         source=f"{cached_source}（{reason}）",
                         has_data=True,
                         verified=verified,
                         fetched_at=str(cached["fetched_at"]),
                     )
+                    if is_stale_reuse_reason(reason):
+                        res["validation_warnings"] = [f"陈旧缓存复用（实际数据日 {real_as_of}）：{reason}"]
+                    return res
 
         now_iso = current.isoformat(timespec="seconds")
         response: Any = None
@@ -671,13 +773,14 @@ class EastmoneyResearchProvider:
             except Exception:
                 pass
 
+        real_as_of = self._extract_source_as_of(response, tier=tier, now=current)
         if has_data:
             _write_json_atomic(
                 cache_path,
                 {
                     "query": query,
                     "source": final_source,
-                    "data_as_of": current.date().isoformat(),
+                    "data_as_of": real_as_of,
                     "response": response,
                     "fetched_at": now_iso,
                 },
@@ -688,7 +791,7 @@ class EastmoneyResearchProvider:
                 "response": response or {},
                 "cached": False,
                 "fallback_reason": fallback_reason if not (self.connector and response and response.get("engine") != "free_market_data") else "",
-                "data_as_of": current.date().isoformat(),
+                "data_as_of": real_as_of,
             },
             source=f"{final_source}（实时）" if tier == "tier0" else final_source,
             has_data=has_data,
