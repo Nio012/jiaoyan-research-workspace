@@ -344,3 +344,44 @@ class OverviewMixin:
         params.append(int(limit))
         with self.connection() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def list_backtest_strategies(self) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, name, description, spec_json, created_at, updated_at FROM backtest_strategies ORDER BY updated_at DESC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["spec"] = json_loads(item.pop("spec_json", "{}"), {})
+            out.append(item)
+        return out
+
+    def save_backtest_strategy(self, data: dict[str, Any], strategy_id: str | None = None) -> dict[str, Any]:
+        sid = str(strategy_id or data.get("id") or uuid.uuid4().hex[:12])
+        now = utc_now()
+        spec = data.get("spec") if isinstance(data.get("spec"), dict) else dict(data)
+        name = str(data.get("name") or spec.get("name") or "").strip()
+        if not name:
+            raise ValueError("策略名称不能为空")
+        spec["name"] = name
+        desc = str(data.get("description") or spec.get("description") or "").strip()
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO backtest_strategies (id, name, description, spec_json, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   name=excluded.name, description=excluded.description,
+                   spec_json=excluded.spec_json, updated_at=excluded.updated_at""",
+                (sid, name[:120], desc[:500], json_dumps(spec), now, now),
+            )
+            row = conn.execute("SELECT * FROM backtest_strategies WHERE id=?", (sid,)).fetchone()
+        res = dict(row) if row else {}
+        if res:
+            res["spec"] = json_loads(res.pop("spec_json", "{}"), {})
+        return res
+
+    def delete_backtest_strategy(self, strategy_id: str) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM backtest_strategies WHERE id=?", (strategy_id,))
+        return cur.rowcount == 1

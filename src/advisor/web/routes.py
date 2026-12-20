@@ -458,6 +458,63 @@ def _post_report_tracking_refresh(ctx: RouteContext) -> RouteResult:
     return 200, refresh_stock_report_tracking(ctx.app.db, ctx.app.project_root)
 
 
+def _get_backtest_templates(ctx: RouteContext) -> RouteResult:
+    from advisor.backtest.nl_parser import SUPPORTED_ASSET_FACTORS, SUPPORTED_MARKET_FACTORS
+    from advisor.backtest.strategy import BUILTIN_STRATEGY_TEMPLATES
+
+    return 200, {
+        "templates": BUILTIN_STRATEGY_TEMPLATES,
+        "saved_strategies": ctx.app.db.list_backtest_strategies(),
+        "asset_factors": SUPPORTED_ASSET_FACTORS,
+        "market_factors": SUPPORTED_MARKET_FACTORS,
+    }
+
+
+def _post_backtest_run(ctx: RouteContext) -> RouteResult:
+    from advisor.backtest.engine import run_backtest_comparison
+
+    body = ctx.body
+    strategies = body.get("strategies")
+    if not isinstance(strategies, list) or not strategies:
+        if isinstance(body.get("strategy"), dict):
+            strategies = [body["strategy"]]
+        else:
+            raise ValueError("请提供至少一个策略配置 strategies")
+    return 200, run_backtest_comparison(
+        strategies,
+        project_root=ctx.app.project_root,
+        start_date=str(body.get("start_date") or "").strip(),
+        end_date=str(body.get("end_date") or "").strip(),
+    )
+
+
+def _post_backtest_parse_nl(ctx: RouteContext) -> RouteResult:
+    from advisor.backtest.nl_parser import compile_nl_strategy
+
+    text = str(ctx.body.get("text") or "").strip()
+    if not text:
+        raise ValueError("策略自然语言描述不能为空")
+    return 200, compile_nl_strategy(
+        text,
+        db=ctx.app.db,
+        secrets=ctx.app.secrets,
+        client=ctx.app.llm_client,
+        profile_id=str(ctx.body.get("profile_id") or "").strip(),
+    )
+
+
+def _post_backtest_strategies(ctx: RouteContext) -> RouteResult:
+    saved = ctx.app.db.save_backtest_strategy(ctx.body)
+    return 201, {"item": saved, "saved_strategies": ctx.app.db.list_backtest_strategies()}
+
+
+def _delete_backtest_strategy(ctx: RouteContext, match: re.Match[str]) -> RouteResult:
+    return 200, {
+        "deleted": ctx.app.db.delete_backtest_strategy(match.group(1)),
+        "saved_strategies": ctx.app.db.list_backtest_strategies(),
+    }
+
+
 def _get_stock_report_detail(ctx: RouteContext, match: re.Match[str]) -> RouteResult:
     report = ctx.app.db.get_stock_deep_dive_report(match.group(1))
     if not report:
@@ -728,6 +785,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/pipeline": _get_pipeline,
         "/api/reports": _get_reports,
         "/api/reports/tracking": _get_report_tracking,
+        "/api/backtest/templates": _get_backtest_templates,
         "/api/research-runs": _get_research_runs,
         "/api/research-sessions": _get_research_sessions,
         "/api/conversations": _get_conversations,
@@ -749,6 +807,9 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/reports/generate": _post_reports_generate,
         "/api/reports/sync": _post_reports_sync,
         "/api/reports/tracking/refresh": _post_report_tracking_refresh,
+        "/api/backtest/run": _post_backtest_run,
+        "/api/backtest/parse-nl": _post_backtest_parse_nl,
+        "/api/backtest/strategies": _post_backtest_strategies,
         "/api/stocks/reports/generate": _post_stock_reports_generate,
         "/api/stocks/reports/import": _post_stock_reports_import,
         "/api/overview/synthesize": _post_overview_synthesize,
@@ -803,6 +864,7 @@ PATTERN_ROUTES: dict[str, list[tuple[re.Pattern[str], PatternHandler]]] = {
         (re.compile(r"/api/catalysts/([\w-]+)"), _delete_catalyst),
         (re.compile(r"/api/watchlist/([\w.-]+)"), _delete_watchlist),
         (re.compile(r"/api/briefings/([\w-]+)"), _delete_briefing),
+        (re.compile(r"/api/backtest/strategies/([\w-]+)"), _delete_backtest_strategy),
     ],
 }
 

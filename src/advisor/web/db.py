@@ -257,6 +257,15 @@ class ResearchDatabase(ReportsMixin, WorkspaceMixin, RunsAndJobsMixin, OverviewM
                     updated_at TEXT NOT NULL,
                     UNIQUE(report_type, report_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS backtest_strategies (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    spec_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(reports)").fetchall()}

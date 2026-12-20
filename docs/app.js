@@ -315,6 +315,7 @@ const viewMeta = {
   chat: ["TEMPORARY DIALOGUE", "临时对话"],
   ideas: ["THESIS MEMORY", "观点记忆"],
   etf: ["ETF FLOW DASHBOARD", "ETF 申赎"],
+  backtest: ["GENERIC BACKTEST ENGINE", "策略回测"],
   settings: ["MODEL & SECRETS", "模型设置"],
 };
 
@@ -367,6 +368,7 @@ function switchView(name, updateHash = true) {
   $("#view-title").textContent = viewMeta[target][1];
   if ($("#sync-reports")) $("#sync-reports").style.display = target === "overview" ? "" : "none";
   if (target === "etf") ensureEtfPanel(false);
+  if (target === "backtest" && !state.backtestMeta) loadBacktestTemplates();
   if (target === "overview" && !state.overview) loadOverview(false);
   if (updateHash && window.location.hash !== `#${target}`) {
     window.history.replaceState(null, "", `#${target}`);
@@ -2424,6 +2426,297 @@ function bindEvents() {
     const result = await api("/api/datasources/check", { method: "POST", body: "{}" });
     $("#research-source-status").textContent = result.map((x) => `${x.name}：${x.status}${x.detail ? `（${x.detail}）` : ""}`).join("；");
   });
+  bindBacktestEvents();
+}
+
+const BT_COLORS = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed"];
+
+async function loadBacktestTemplates() {
+  try {
+    const data = await api("/api/backtest/templates");
+    state.backtestMeta = data;
+    if (!state.backtestQueue) {
+      state.backtestQueue = (data.templates || []).slice(0, 3).map((t) => ({ ...t }));
+    }
+    const sel = $("#bt-nl-profile");
+    if (sel && state.profiles?.length) {
+      sel.innerHTML = '<option value="">离线快速解析（零延迟）</option>' + state.profiles
+        .filter((p) => p.enabled)
+        .map((p) => `<option value="${esc(p.id)}">AI 编译：${esc(p.name)}</option>`)
+        .join("");
+    }
+    if ($("#bt-spec-json") && !$("#bt-spec-json").value.trim() && data.templates?.length) {
+      $("#bt-spec-json").value = JSON.stringify(data.templates[1] || data.templates[0], null, 2);
+    }
+    renderBacktestTemplates();
+    renderBacktestQueue();
+  } catch (err) {
+    toast(`加载策略模板失败：${err.message}`, true);
+  }
+}
+
+function renderBacktestTemplates() {
+  const box = $("#bt-tpl-list");
+  if (!box || !state.backtestMeta) return;
+  const templates = state.backtestMeta.templates || [];
+  const saved = state.backtestMeta.saved_strategies || [];
+  const items = [
+    ...templates.map((t) => ({ id: t.id, name: t.name, desc: t.description || "", spec: t, saved: false })),
+    ...saved.map((s) => ({ id: s.id, name: s.name, desc: s.description || "", spec: s.spec, saved: true })),
+  ];
+  box.innerHTML = items.map((it, idx) => `
+    <div class="bt-tpl-item">
+      <div class="bt-tpl-top">
+        <b>${it.saved ? "★ " : ""}${esc(it.name)}</b>
+        <div>
+          <button class="link-btn" data-bt-load="${idx}">编辑</button>
+          <button class="link-btn" data-bt-add="${idx}">＋PK</button>
+          ${it.saved ? `<button class="link-btn danger" data-bt-del="${esc(it.id)}">删</button>` : ""}
+        </div>
+      </div>
+      <small class="muted">${esc(it.desc.slice(0, 80))}</small>
+    </div>
+  `).join("");
+  $$("#bt-tpl-list [data-bt-load]").forEach((btn) => {
+    btn.onclick = () => {
+      const it = items[Number(btn.dataset.btLoad)];
+      if (it && $("#bt-spec-json")) $("#bt-spec-json").value = JSON.stringify(it.spec, null, 2);
+    };
+  });
+  $$("#bt-tpl-list [data-bt-add]").forEach((btn) => {
+    btn.onclick = () => {
+      const it = items[Number(btn.dataset.btAdd)];
+      if (!it) return;
+      state.backtestQueue = state.backtestQueue || [];
+      if (state.backtestQueue.length >= 5) return toast("单次最多同图对比 5 条策略", true);
+      state.backtestQueue.push({ ...it.spec });
+      renderBacktestQueue();
+      toast(`已加入 PK 队列：${it.name}`);
+    };
+  });
+  $$("#bt-tpl-list [data-bt-del]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/backtest/strategies/${btn.dataset.btDel}`, { method: "DELETE" });
+        state.backtestMeta.saved_strategies = res.saved_strategies || [];
+        renderBacktestTemplates();
+        toast("已删除自定义策略");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+}
+
+function renderBacktestQueue() {
+  const bar = $("#bt-queue-bar");
+  const queue = state.backtestQueue || [];
+  if ($("#bt-queue-count")) $("#bt-queue-count").textContent = String(queue.length);
+  if (!bar) return;
+  bar.innerHTML = queue.length
+    ? queue.map((sp, i) => `
+        <span class="bt-queue-chip" style="border-color:${BT_COLORS[i % BT_COLORS.length]};">
+          <i class="bt-legend-dot" style="background:${BT_COLORS[i % BT_COLORS.length]};"></i>
+          ${esc(sp.name || `策略${i + 1}`)}
+          <button data-bt-rm="${i}" title="移出队列">×</button>
+        </span>
+      `).join("")
+    : '<span class="muted">PK 队列为空：将直接运行左侧编辑器中的单个策略，或从模板列表点「＋PK」添加多策略对比。</span>';
+  $$("#bt-queue-bar [data-bt-rm]").forEach((btn) => {
+    btn.onclick = () => {
+      state.backtestQueue.splice(Number(btn.dataset.btRm), 1);
+      renderBacktestQueue();
+    };
+  });
+}
+
+function renderBacktestSvgChart(results) {
+  const wrap = $("#bt-chart-wrap");
+  if (!wrap) return;
+  const valid = results.filter((r) => r.curve && r.curve.dates && r.curve.dates.length >= 2);
+  if (!valid.length) {
+    wrap.innerHTML = '<div class="empty-state"><b>无有效净值曲线可渲染</b></div>';
+    return;
+  }
+  const allDates = [...new Set(valid.flatMap((r) => r.curve.dates))].sort();
+  const dateIdx = new Map(allDates.map((d, i) => [d, i]));
+  const allVals = valid.flatMap((r) => [...r.curve.nav, ...(r.curve.benchmark_nav || [])]).filter((v) => Number.isFinite(v));
+  const minV = Math.min(...allVals, 0.95);
+  const maxV = Math.max(...allVals, 1.05);
+  const padV = (maxV - minV) * 0.08 || 0.1;
+  const lo = minV - padV;
+  const hi = maxV + padV;
+  const W = 860, H = 300, ML = 50, MR = 20, MT = 16, MB = 28;
+  const PW = W - ML - MR, PH = H - MT - MB;
+  const xOf = (d) => ML + ((dateIdx.get(d) || 0) / Math.max(1, allDates.length - 1)) * PW;
+  const yOf = (v) => MT + (1 - (v - lo) / Math.max(1e-6, hi - lo)) * PH;
+
+  const gridLines = [0, 0.25, 0.5, 0.75, 1].map((t) => {
+    const val = lo + (hi - lo) * t;
+    const y = yOf(val);
+    return `<line x1="${ML}" y1="${y.toFixed(1)}" x2="${W - MR}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+            <text x="${ML - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#64748b">${val.toFixed(2)}</text>`;
+  }).join("");
+
+  const benchRef = valid[0].curve;
+  const benchPts = benchRef.dates.map((d, i) => `${xOf(d).toFixed(1)},${yOf(benchRef.benchmark_nav[i]).toFixed(1)}`).join(" ");
+  const benchPath = `<polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4" points="${benchPts}"/>`;
+
+  const lines = valid.map((r, idx) => {
+    const color = BT_COLORS[idx % BT_COLORS.length];
+    const pts = r.curve.dates.map((d, i) => `${xOf(d).toFixed(1)},${yOf(r.curve.nav[i]).toFixed(1)}`).join(" ");
+    return `<polyline fill="none" stroke="${color}" stroke-width="2.2" points="${pts}"/>`;
+  }).join("");
+
+  const xTicks = [0, Math.floor(allDates.length / 2), allDates.length - 1].map((i) => {
+    const d = allDates[i];
+    return `<text x="${xOf(d).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(d)}</text>`;
+  }).join("");
+
+  const legend = [
+    ...valid.map((r, i) => `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:${BT_COLORS[i % BT_COLORS.length]};"></i><b>${esc(r.name)}</b> (${r.curve.nav[r.curve.nav.length - 1].toFixed(3)})</span>`),
+    `<span class="bt-legend-item"><i class="bt-legend-dot" style="background:#94a3b8;"></i>${esc(benchRef.benchmark_name || "沪深300")}基准 (${benchRef.benchmark_nav[benchRef.benchmark_nav.length - 1].toFixed(3)})</span>`,
+  ].join("");
+
+  wrap.innerHTML = `<div class="bt-legend">${legend}</div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;">${gridLines}${benchPath}${lines}${xTicks}</svg>`;
+}
+
+function renderBacktestRebalances(index) {
+  const results = state.lastBacktestResults || [];
+  const r = results[index] || results[0];
+  const tbody = $("#bt-rebal-tbody");
+  if (!tbody) return;
+  const rows = (r && r.rebalances) || [];
+  tbody.innerHTML = rows.length
+    ? [...rows].reverse().map((rb) => {
+        const holds = (rb.holdings || []).map((h) => `${h.name}(${h.weight_pct}%)`).join("、") || "空仓";
+        return `<tr>
+          <td><small>${esc(rb.signal_date)} → <b>${esc(rb.exec_date)}</b></small></td>
+          <td>${rb.turnover_pct}%</td>
+          <td>${esc(holds)}</td>
+          <td>${rb.cash_pct}%</td>
+          <td><small class="muted">${esc(rb.note || "")}</small></td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="5" class="muted">无调仓记录</td></tr>';
+}
+
+async function runBacktestAction() {
+  const btn = $("#bt-run-btn");
+  let strategies = [...(state.backtestQueue || [])];
+  if (!strategies.length) {
+    try {
+      strategies = [JSON.parse($("#bt-spec-json").value)];
+    } catch (err) {
+      return toast(`策略 JSON 格式有误：${err.message}`, true);
+    }
+  }
+  btn.disabled = true;
+  btn.textContent = "正在运行严格 T+1 回测…";
+  try {
+    const res = await api("/api/backtest/run", {
+      method: "POST",
+      body: JSON.stringify({
+        strategies,
+        start_date: $("#bt-start-date")?.value || "",
+        end_date: $("#bt-end-date")?.value || "",
+      }),
+    });
+    const results = res.results || [];
+    state.lastBacktestResults = results;
+    if ($("#bt-bias-notice") && res.bias_notice) $("#bt-bias-notice").textContent = res.bias_notice;
+    renderBacktestSvgChart(results);
+    $("#bt-metrics-tbody").innerHTML = results.map((r, idx) => {
+      if (r.error) return `<tr><td><b>${esc(r.name)}</b></td><td colspan="8" class="c-down">${esc(r.error)}</td></tr>`;
+      const m = r.metrics || {};
+      const retCls = (m.total_return_pct || 0) >= 0 ? "c-up" : "c-down";
+      const exCls = (m.excess_return_pct || 0) >= 0 ? "c-up" : "c-down";
+      return `<tr>
+        <td><i class="bt-legend-dot" style="background:${BT_COLORS[idx % BT_COLORS.length]};margin-right:5px;"></i><b>${esc(r.name)}</b></td>
+        <td class="${retCls}"><b>${fmtSigned(m.total_return_pct, 2, "%")}</b></td>
+        <td class="${retCls}">${fmtSigned(m.cagr_pct, 2, "%")}</td>
+        <td class="${exCls}">${fmtSigned(m.excess_return_pct, 2, "%")}</td>
+        <td>${m.sharpe ?? "--"}</td>
+        <td class="c-down">${fmtSigned(m.max_drawdown_pct, 2, "%")}<br><small class="muted">${esc(m.max_drawdown_period || "")}</small></td>
+        <td>${m.win_rate_60d_pct != null ? m.win_rate_60d_pct + "%" : "--"}</td>
+        <td>${m.win_rate_120d_pct != null ? m.win_rate_120d_pct + "%" : "--"}</td>
+        <td><small>${m.ann_turnover_pct ?? "--"}% / -${m.total_fee_drag_pct ?? 0}%</small></td>
+      </tr>`;
+    }).join("");
+    const sel = $("#bt-rebal-select");
+    if (sel) {
+      sel.innerHTML = results.map((r, i) => `<option value="${i}">${esc(r.name)}（${r.rebalance_count || 0}次调仓）</option>`).join("");
+      sel.onchange = () => renderBacktestRebalances(Number(sel.value));
+    }
+    renderBacktestRebalances(0);
+    toast(`回测完成：已对比 ${results.length} 条策略`);
+  } catch (err) {
+    toast(`回测失败：${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 运行多策略同图回测";
+  }
+}
+
+function bindBacktestEvents() {
+  if ($("#bt-nl-parse")) {
+    $("#bt-nl-parse").onclick = async () => {
+      const text = ($("#bt-nl-input")?.value || "").trim();
+      if (!text) return toast("请先输入一句中文策略描述", true);
+      try {
+        const res = await api("/api/backtest/parse-nl", {
+          method: "POST",
+          body: JSON.stringify({ text, profile_id: $("#bt-nl-profile")?.value || "" }),
+        });
+        $("#bt-spec-json").value = JSON.stringify(res.spec, null, 2);
+        toast(`已解析为标准策略规则（编译器：${res.compiler}），可直接加入 PK 或微调参数`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  }
+  if ($("#bt-add-queue")) {
+    $("#bt-add-queue").onclick = () => {
+      try {
+        const sp = JSON.parse($("#bt-spec-json").value);
+        state.backtestQueue = state.backtestQueue || [];
+        if (state.backtestQueue.length >= 5) return toast("单次最多同图对比 5 条策略", true);
+        state.backtestQueue.push(sp);
+        renderBacktestQueue();
+        toast(`已加入 PK 队列：${sp.name || "自定义策略"}`);
+      } catch (err) {
+        toast(`策略 JSON 格式有误：${err.message}`, true);
+      }
+    };
+  }
+  if ($("#bt-save-strategy")) {
+    $("#bt-save-strategy").onclick = async () => {
+      try {
+        const sp = JSON.parse($("#bt-spec-json").value);
+        const res = await api("/api/backtest/strategies", { method: "POST", body: JSON.stringify({ name: sp.name, description: sp.description || "", spec: sp }) });
+        if (state.backtestMeta) state.backtestMeta.saved_strategies = res.saved_strategies || [];
+        renderBacktestTemplates();
+        toast(`策略「${res.item?.name}」已保存到本地策略库`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  }
+  if ($("#bt-run-btn")) $("#bt-run-btn").onclick = runBacktestAction;
+  if ($("#bt-clear-queue")) {
+    $("#bt-clear-queue").onclick = () => {
+      state.backtestQueue = [];
+      renderBacktestQueue();
+    };
+  }
+  if ($("#bt-load-default-pk")) {
+    $("#bt-load-default-pk").onclick = () => {
+      if (!state.backtestMeta) return loadBacktestTemplates();
+      state.backtestQueue = (state.backtestMeta.templates || []).slice(0, 3).map((t) => ({ ...t }));
+      renderBacktestQueue();
+    };
+  }
 }
 
 async function boot() {

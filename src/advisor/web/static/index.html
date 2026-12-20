@@ -28,6 +28,7 @@
           <button class="nav-item" data-view="chat" hidden>临时对话</button>
           <button class="nav-item" data-view="ideas">观点记忆</button>
           <button class="nav-item nav-item-etf" data-view="etf">⇄ ETF 申赎</button>
+          <button class="nav-item" data-view="backtest">策略回测</button>
           <button class="nav-item" data-view="settings">模型设置</button>
         </nav>
       </div>
@@ -610,6 +611,81 @@
         </div>
       </section>
 
+      <section class="view" id="view-backtest">
+        <div class="report-layout">
+          <aside class="report-browser panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">GENERIC BACKTEST ENGINE</span><h2>通用策略回测模型</h2></div>
+              <span class="count" id="bt-queue-count">0</span>
+            </div>
+            <div class="stock-generator">
+              <label>① 一句话自然语言生成策略（支持规则轮动或「代码 权重%」组合）
+                <textarea id="bt-nl-input" rows="3" placeholder="例如：每20日调仓，从行业ETF选60D净申赎前3，宽基与行业共振为正满仓，否则半仓切30年国债511090；或输入 300308.SZ 20%, 300502.SZ 20%, 588200 20%, 513180 20%, 513060 10% 每60日再平衡"></textarea>
+              </label>
+              <div class="form-grid two" style="margin-bottom:8px;">
+                <select id="bt-nl-profile" title="可选大模型编译（默认离线确定性编译）"><option value="">离线快速解析（零延迟）</option></select>
+                <button class="button secondary" id="bt-nl-parse" type="button">✨ 编译为策略规则</button>
+              </div>
+
+              <div class="bt-subhead">② 预设模板 &amp; 我的策略库（点击载入或加入 PK）</div>
+              <div class="bt-tpl-list" id="bt-tpl-list"><div class="muted">正在加载策略模板…</div></div>
+
+              <div class="bt-subhead">③ 通用声明式策略编辑器（StrategySpec JSON · 任意策略可扩展）</div>
+              <textarea id="bt-spec-json" class="bt-json-editor" rows="12" spellcheck="false"></textarea>
+              <div class="form-grid two" style="margin:6px 0;">
+                <label>起始日期（选填）<input id="bt-start-date" type="date"></label>
+                <label>截止日期（选填）<input id="bt-end-date" type="date"></label>
+              </div>
+              <div class="form-grid two" style="margin-bottom:6px;">
+                <button class="button secondary" id="bt-add-queue" type="button">＋ 加入对比队列</button>
+                <button class="button secondary" id="bt-save-strategy" type="button">保存到策略库</button>
+              </div>
+              <button class="button primary wide" id="bt-run-btn" type="button">⚡ 运行多策略同图回测</button>
+              <small class="muted">引擎严格执行 T+1 成交、扣除双边费率滑点、杜绝未来函数；任意新规则均按统一 StrategySpec 执行。</small>
+            </div>
+          </aside>
+
+          <article class="report-content panel">
+            <div class="panel-head">
+              <div><span class="eyebrow">MULTI-STRATEGY COMPARISON</span><h2>多策略净值 PK × 60–120 日绩效评估</h2></div>
+              <div class="ov-synth-tools">
+                <button class="button secondary mini" id="bt-load-default-pk" type="button">载入默认 3 策略 PK</button>
+                <button class="button secondary mini" id="bt-clear-queue" type="button">清空队列</button>
+              </div>
+            </div>
+            <div class="bt-queue-bar" id="bt-queue-bar"></div>
+            <div class="ov-scope-notice" id="bt-bias-notice">
+              点击左侧「⚡ 运行多策略同图回测」即可在本地 3 年 ETF 库或 5 年个股日线上运行严格 T+1 含成本回测。
+            </div>
+            <div class="bt-chart-wrap" id="bt-chart-wrap">
+              <div class="empty-state">
+                <b>多策略净值对比曲线将在此渲染</b>
+                <span>支持最多 5 条任意自定义策略与沪深 300 基准同图叠加对比。</span>
+              </div>
+            </div>
+            <div class="bt-subhead">核心绩效对比表（含 60D / 120D 滚动持有胜率与费率损耗）</div>
+            <div class="table-wrap">
+              <table class="ov-table compact">
+                <thead>
+                  <tr><th>策略名称</th><th>累计收益</th><th>年化收益</th><th>相对沪深300超额</th><th>夏普</th><th>最大回撤(区间)</th><th>60D胜率</th><th>120D胜率</th><th>年换手/费损</th></tr>
+                </thead>
+                <tbody id="bt-metrics-tbody"><tr><td colspan="9" class="muted">尚未运行回测</td></tr></tbody>
+              </table>
+            </div>
+            <div class="panel-head" style="margin-top:14px;">
+              <div class="bt-subhead" style="margin:0;">逐次调仓与持仓明细（严格 T+1 执行记录）</div>
+              <select id="bt-rebal-select" class="mini-select"><option value="0">暂无调仓记录</option></select>
+            </div>
+            <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
+              <table class="ov-table compact">
+                <thead><tr><th>信号日 → 执行日</th><th>换手率</th><th>目标持仓权重</th><th>现金</th><th>触发说明</th></tr></thead>
+                <tbody id="bt-rebal-tbody"><tr><td colspan="5" class="muted">--</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <section class="view" id="view-settings">
         <div class="settings-layout">
           <div class="panel profiles-panel">
@@ -715,6 +791,6 @@
     </div>
   </div>
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=20261221a"></script>
+  <script src="/app.js?v=20261221b"></script>
 </body>
 </html>
