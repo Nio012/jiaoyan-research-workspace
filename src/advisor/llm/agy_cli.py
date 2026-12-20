@@ -40,6 +40,26 @@ def binary_for(profile: dict[str, Any]) -> str:
     return "agy"
 
 
+_TRANSIENT_NETWORK_TOKENS = (
+    "eof",
+    "connection reset",
+    "broken pipe",
+    "tls handshake",
+    "i/o timeout",
+    "connection refused",
+    "remote error",
+    "http2: client connection lost",
+)
+
+
+def _is_transient_startup_network_error(err_msg: str, elapsed_seconds: float) -> bool:
+    """Only retry fast startup network/TLS drops (<30s); never retry long timeouts or model errors."""
+    if elapsed_seconds > 30.0:
+        return False
+    lower = (err_msg or "").lower()
+    return any(tok in lower for tok in _TRANSIENT_NETWORK_TOKENS)
+
+
 def complete(
     profile: dict[str, Any],
     messages: list[dict[str, str]],
@@ -54,6 +74,30 @@ def complete(
     if cancel_event and cancel_event.is_set():
         raise AgyCLIError("Antigravity 分析已取消")
 
+    max_attempts = 2
+    for attempt in range(max_attempts):
+        started = time.monotonic()
+        try:
+            return _complete_once(binary, profile, messages, response_format, limit, cancel_event)
+        except AgyCLIError as exc:
+            elapsed = time.monotonic() - started
+            if attempt < max_attempts - 1 and _is_transient_startup_network_error(str(exc), elapsed):
+                if cancel_event and cancel_event.is_set():
+                    raise
+                time.sleep(1.5)
+                continue
+            raise
+    raise AgyCLIError("Antigravity CLI 调用失败")
+
+
+def _complete_once(
+    binary: str,
+    profile: dict[str, Any],
+    messages: list[dict[str, str]],
+    response_format: str,
+    limit: float,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict[str, Any]]:
     with tempfile.TemporaryDirectory(prefix="advisor-agy-") as folder:
         root = Path(folder)
         preamble = (
