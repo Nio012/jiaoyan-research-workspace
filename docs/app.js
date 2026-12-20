@@ -364,14 +364,15 @@ async function ensureEtfPanel(forceReload = false) {
 }
 
 function switchView(name, updateHash = true) {
-  const target = viewMeta[name] ? name : "overview";
+  const normalized = name === "reports" ? "overview" : name;
+  const target = viewMeta[normalized] && $(`#view-${normalized}`) ? normalized : "overview";
   $$(".view").forEach((item) => item.classList.remove("active"));
   $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === target));
-  $(`#view-${target}`).classList.add("active");
+  $(`#view-${target}`)?.classList.add("active");
   document.body.classList.toggle("etf-mode", target === "etf");
   $("#view-eyebrow").textContent = viewMeta[target][0];
   $("#view-title").textContent = viewMeta[target][1];
-  $("#sync-reports").style.display = target === "reports" ? "" : "none";
+  if ($("#sync-reports")) $("#sync-reports").style.display = target === "overview" ? "" : "none";
   if (target === "etf") ensureEtfPanel(false);
   if (target === "overview" && !state.overview) loadOverview(false);
   if (updateHash && window.location.hash !== `#${target}`) {
@@ -385,23 +386,32 @@ function fmtSigned(val, digits = 2, suffix = "") {
   return `${n > 0 ? "+" : ""}${n.toFixed(digits)}${suffix}`;
 }
 
-async function loadOverview(force = false) {
+async function loadOverview(userTriggered = false) {
   const btn = $("#ov-refresh");
-  if (btn && force) {
+  const mode = $("#ov-refresh-mode")?.value || "smart";
+  if (btn && userTriggered) {
     btn.disabled = true;
     btn.textContent = "刷新中…";
   }
   try {
-    const data = await api(`/api/overview${force ? "?refresh=1" : ""}`);
+    const query = userTriggered ? `?refresh_mode=${encodeURIComponent(mode)}` : "?refresh_mode=smart";
+    const data = await api(`/api/overview${query}`);
     state.overview = data;
+    if (data.pipeline) {
+      state.pipeline = data.pipeline;
+      renderPipeline();
+    }
     renderOverview();
-    if (force) toast("已刷新同花顺 fuyao 与 ETF 实时数据");
+    if (userTriggered) {
+      const rs = data.refresh_summary || {};
+      toast(`数据刷新完成（复用 ${rs.reused_count ?? 0} 项 · 实时新拉 ${rs.fetched_count ?? 0} 项）`);
+    }
   } catch (error) {
     toast(`决策总览加载失败：${error.message}`, true);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "刷新实时数据";
+      btn.textContent = "按策略刷新数据";
     }
   }
 }
@@ -424,11 +434,16 @@ function renderOverview() {
 
   const fuyaoList = ov.data_layer?.fuyao_configured || [];
   const activeBriefCount = (ov.briefings || []).filter((b) => b.enabled).length;
+  const rs = ov.refresh_summary || {};
+  const phaseLabel = rs.market_phase?.label || "市场时钟就绪";
   $("#ov-source-strip").innerHTML = [
+    `<span class="ov-src-tag ok">● ${esc(phaseLabel)}</span>`,
+    `<span class="ov-src-tag">● 本次分层：复用 ${rs.reused_count ?? 0} 项 · 实时新拉 ${rs.fetched_count ?? 0} 项</span>`,
     `<span class="ov-src-tag ${fuyaoList.length ? "ok" : "warn"}">● 同花顺 fuyao MCP：${fuyaoList.length ? `已接入 ${fuyaoList.length} 通道` : "未配置"}</span>`,
     `<span class="ov-src-tag ${etf.online ? "ok" : "warn"}">● ETF 资金面板：${etf.online ? "在线联动" : "离线（未启动 8766）"}</span>`,
-    `<span class="ov-src-tag">● 个股报告：${(ov.latest_reports?.stocks || []).length} 份 ｜ 启用研报资料：${activeBriefCount} 份 ｜ 活跃观点：${(ov.active_ideas || []).length} 条</span>`,
+    `<span class="ov-src-tag">● 个股报告：${(ov.latest_reports?.stocks || []).length} 份 ｜ 启用研报：${activeBriefCount} 份 ｜ 活跃观点：${(ov.active_ideas || []).length} 条</span>`,
   ].join("");
+  renderOverviewCacheAudit(rs);
 
   // --- Thermometer 1: Broad Macro & Policy Liquidity ---
   const bm = macro.broad_macro || {};
@@ -496,15 +511,22 @@ function renderOverview() {
   renderOverviewNews(bm.policy_news || []);
   renderOverviewBriefings(ov.briefings || []);
 
-  // Synthesis history & latest conclusion
+  // Synthesis history & merged historical premarket/daily reports archive
   const synths = ov.syntheses || [];
   const histSel = $("#ov-synth-history");
-  histSel.innerHTML = synths.length
-    ? synths.map((s) => `<option value="${esc(s.id)}">${esc(formatReportTime(s.generated_at))} · ${esc(s.model_name || "模型")}</option>`).join("")
-    : '<option value="">暂无历史研判</option>';
+  if (histSel) {
+    histSel.innerHTML = synths.length
+      ? synths.map((s) => `<option value="${esc(s.id)}">${esc(formatReportTime(s.generated_at))} · ${esc(s.model_name || "模型")}</option>`).join("")
+      : '<option value="">暂无历史研判</option>';
+  }
+  const legacyReports = ov.latest_reports?.daily || state.reports || [];
+  renderLegacyReportDropdown(legacyReports);
   if (synths.length) {
     renderOverviewSynthesis(synths[0]);
   }
+
+  // Merged 55-industry rotation, overseas mapping & live geopolitical news
+  renderOverviewMarketRotation(ov.market_rotation || {});
 
   // Sector resonance table
   const sectors = ov.sector_matrix || [];
@@ -634,11 +656,125 @@ function renderOverviewBriefings(list) {
   });
 }
 
+function renderOverviewCacheAudit(rs = {}) {
+  const sumEl = $("#ov-cache-summary");
+  const gridEl = $("#ov-cache-items");
+  if (!sumEl || !gridEl) return;
+  const items = Object.values(rs.items || {});
+  const modeName = { smart: "智能分层", news_only: "仅刷新闻", force_all: "强制全量" }[rs.refresh_mode] || "智能分层";
+  sumEl.textContent = `分层刷新审计（${modeName}）：复用 ${rs.reused_count ?? 0} 项 · 实时新拉 ${rs.fetched_count ?? 0} 项（点击展开明细）`;
+  const badgeText = { fetched: "实时新拉", reused: "缓存复用", fallback: "回退缓存", missing: "缺失", offline: "离线" };
+  gridEl.innerHTML = items.length
+    ? items.map((it) => `
+        <div class="ov-cache-item">
+          <div class="ov-cache-item-head">
+            <b>${esc(it.label || "--")} <small class="muted">${esc(it.tier || "")}</small></b>
+            <span class="ov-audit-badge ${esc(it.status || "missing")}">${esc(badgeText[it.status] || it.status || "--")}</span>
+          </div>
+          <small class="muted">${esc(it.reason || "--")}${it.fetched_at ? ` · ${esc(formatReportTime(it.fetched_at))}` : ""}</small>
+        </div>`).join("")
+    : '<span class="muted">暂无明细</span>';
+}
+
+function renderLegacyReportDropdown(list = []) {
+  const sel = $("#ov-legacy-report-history");
+  if (!sel) return;
+  sel.innerHTML = `<option value="">历史盘前/日报归档（${list.length}）</option>` +
+    list.map((r) => `<option value="${esc(r.id)}">${esc(r.report_date || "")} · ${esc(r.title || "日报")}</option>`).join("");
+}
+
+function renderOverviewMarketRotation(rot = {}) {
+  const ind = rot.industry || {};
+  const ovs = rot.overseas || {};
+  const geo = rot.geopolitics || {};
+  if ($("#ov-rot-date")) {
+    $("#ov-rot-date").textContent = ind.data_as_of
+      ? `数据截至 ${ind.data_as_of} · 覆盖 ${ind.total_count || 0} 行业`
+      : "暂无 55 行业缓存";
+  }
+  const renderRows = (rows) => rows.length
+    ? rows.map((r) => {
+        const chg = r.latest_change_pct;
+        const chgNum = typeof chg === "number" ? chg : parseFloat(String(chg || "").replace("%", ""));
+        const cls = Number.isFinite(chgNum) ? (chgNum > 0 ? "c-up" : chgNum < 0 ? "c-down" : "") : "";
+        const chgTxt = chg == null ? "--" : (String(chg).includes("%") ? String(chg) : `${fmtSigned(chgNum, 2, "%")}`);
+        return `<tr>
+          <td>${esc(r.rank ?? "--")}</td>
+          <td><b>${esc(r.industry || "--")}</b></td>
+          <td>${r.total_score != null ? Number(r.total_score).toFixed(1) : "--"}</td>
+          <td class="${cls}">${esc(chgTxt)}</td>
+          <td><span class="tag">${esc(r.conclusion || "--")}</span></td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="5" class="muted">暂无数据，点击「智能补拉 19 批」或「一键全量推演」更新</td></tr>';
+  if ($("#ov-rot-top-tbody")) $("#ov-rot-top-tbody").innerHTML = renderRows(ind.top || []);
+  if ($("#ov-rot-bot-tbody")) $("#ov-rot-bot-tbody").innerHTML = renderRows(ind.bottom || []);
+
+  if ($("#ov-ovs-date")) {
+    $("#ov-ovs-date").textContent = ovs.date ? `更新于 ${ovs.date} · ${ovs.returned || 0} 项` : "暂无海外缓存";
+  }
+  if ($("#ov-ovs-tbody")) {
+    const items = ovs.items || [];
+    $("#ov-ovs-tbody").innerHTML = items.length
+      ? items.map((it) => {
+          const chg = it.change;
+          const chgNum = parseFloat(String(chg || "").replace("%", ""));
+          const cls = Number.isFinite(chgNum) ? (chgNum > 0 ? "c-up" : chgNum < 0 ? "c-down" : "") : "";
+          return `<tr>
+            <td><b>${esc(it.entity || "--")}</b></td>
+            <td><small class="muted">${esc(it.date || "--")}</small></td>
+            <td>${esc(it.close ?? "--")}</td>
+            <td class="${cls}">${esc(chg ?? "--")}</td>
+          </tr>`;
+        }).join("")
+      : '<tr><td colspan="4" class="muted">暂无海外映射数据</td></tr>';
+  }
+
+  if ($("#ov-geo-news-list")) {
+    const headlines = geo.headlines || [];
+    $("#ov-geo-news-list").innerHTML = headlines.length
+      ? headlines.map((n) => `
+          <div class="ov-news-item">
+            <div class="ov-news-meta">
+              <span><span class="tag">国际/地缘</span>${esc(n.source || "")}</span>
+              <span>${esc(n.time || "")}</span>
+            </div>
+            <div class="ov-news-title">${esc(n.title || "")}</div>
+          </div>`).join("")
+      : '<div class="empty-state"><span>暂无国际政治新闻缓存，推演时会自动实时拉取</span></div>';
+  }
+}
+
 function renderOverviewSynthesis(synth) {
   if (!synth) return;
   state.activeSynthMarkdown = synth.summary_markdown || "";
-  $("#ov-copy-synth").hidden = !state.activeSynthMarkdown;
+  if ($("#ov-copy-synth")) $("#ov-copy-synth").hidden = !state.activeSynthMarkdown;
+  if ($("#copy-report")) $("#copy-report").hidden = true;
+  if ($("#delete-report")) {
+    $("#delete-report").hidden = true;
+    $("#delete-report").dataset.reportId = "";
+  }
+  if ($("#ov-legacy-report-history")) $("#ov-legacy-report-history").value = "";
   $("#ov-synth-body").innerHTML = markdown(state.activeSynthMarkdown);
+}
+
+async function openLegacyReportInOverview(id) {
+  if (!id) return;
+  try {
+    const report = await api(`/api/reports/${id}`);
+    state.activeReport = Number(id);
+    state.activeReportMarkdown = report.markdown_content || "";
+    if ($("#ov-copy-synth")) $("#ov-copy-synth").hidden = true;
+    if ($("#copy-report")) $("#copy-report").hidden = !state.activeReportMarkdown;
+    if ($("#delete-report")) {
+      $("#delete-report").hidden = false;
+      $("#delete-report").dataset.reportId = String(id);
+    }
+    const metaBanner = `> [!NOTE] 历史归档报告：${report.title || "日报"} ｜ 日期 ${report.report_date || "--"} ｜ 数据截至 ${report.data_as_of || "--"}\n\n`;
+    $("#ov-synth-body").innerHTML = markdown(metaBanner + state.activeReportMarkdown);
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 function renderOverviewCatalysts(list) {
@@ -750,7 +886,7 @@ function renderOverviewPortfolio(portfolio) {
 async function synthesizeOverview() {
   const profileId = $("#ov-profile").value;
   const focus = $("#ov-focus").value.trim();
-  const includePremarket = !!$("#ov-include-premarket")?.checked;
+  const refreshMode = $("#ov-refresh-mode")?.value || "smart";
   const btn = $("#ov-synthesize");
   const statusEl = $("#ov-run-status");
   if (!profileId) return toast("请选择推演模型", true);
@@ -758,12 +894,12 @@ async function synthesizeOverview() {
   btn.textContent = "启动全量推演中…";
   if (statusEl) {
     statusEl.hidden = false;
-    statusEl.textContent = "正在提交全量推演流水线…";
+    statusEl.textContent = "正在提交分层全量推演流水线…";
   }
   try {
     const run = await api("/api/overview/full-run", {
       method: "POST",
-      body: JSON.stringify({ profile_id: profileId, focus, include_premarket: includePremarket }),
+      body: JSON.stringify({ profile_id: profileId, focus, refresh_mode: refreshMode }),
     });
     const startedAt = Date.now();
     while (true) {
@@ -774,14 +910,10 @@ async function synthesizeOverview() {
       if (statusEl) statusEl.textContent = label;
       if (current.status === "completed") {
         await loadOverview(false);
-        if (includePremarket) {
-          state.reports = await api("/api/reports");
-          renderReports();
-          if (current.premarket_report_id) await openReport(Number(current.premarket_report_id));
-        }
+        await refreshPipeline(true);
         const warnTxt = (current.warnings || []).length ? `（提示：${current.warnings.join("；")}）` : "";
-        if (statusEl) statusEl.textContent = `全量推演已完成（耗时 ${elapsed}）${warnTxt}`;
-        toast(includePremarket ? "盘前推演与统一综合研判已全部生成" : "统一综合研判已生成并归档");
+        if (statusEl) statusEl.textContent = `${current.stage_label || "全量推演已完成"}（耗时 ${elapsed}）${warnTxt}`;
+        toast("统一综合研判已生成并归档");
         break;
       }
       if (current.status === "failed") {
@@ -816,16 +948,20 @@ function renderPipeline() {
   const industryWindow = industry.window_start ? formatReportTime(industry.window_start) : "未建立窗口";
   const overseasWindow = overseas.window_start ? formatReportTime(overseas.window_start) : "未建立窗口";
 
-  $("#industry-progress").textContent = `${industry.completed} / ${industry.total}`;
-  $("#overseas-progress").textContent = `${overseas.completed} / ${overseas.total}`;
-  $("#industry-bar").style.width = `${Math.min(100, industry.total ? (industry.completed / industry.total) * 100 : 0)}%`;
-  $("#overseas-bar").style.width = `${Math.min(100, overseas.total ? (overseas.completed / overseas.total) * 100 : 0)}%`;
-  $("#pipeline-note").textContent = active
-    ? "本机 Python 正在分批采集"
-    : `指数 ${idx.completed}/${idx.total}｜行业窗口 ${industryWindow}，过期 ${industry.stale || 0} 批｜海外窗口 ${overseasWindow}，过期 ${overseas.stale || 0} 批｜新闻 ${geopolitics.completed}/${geopolitics.total}`;
-  $("#job-status").textContent = active
-    ? `${active.job_type === "industry" ? "行业" : active.job_type === "overseas" ? "海外" : active.job_type === "premarket" ? "盘前总控" : active.job_type === "indexes" ? "指数" : "新闻"} · ${active.message} · ${active.completed_batches}/${active.total_batches}`
-    : `当前窗口待命 · 指数 ${idx.completed}/${idx.total} · 行业 ${industry.completed}/${industry.total} · 海外 ${overseas.completed}/${overseas.total} · 新闻 ${geopolitics.completed}/${geopolitics.total}`;
+  if ($("#industry-progress")) $("#industry-progress").textContent = `${industry.completed} / ${industry.total}`;
+  if ($("#overseas-progress")) $("#overseas-progress").textContent = `${overseas.completed} / ${overseas.total}`;
+  if ($("#industry-bar")) $("#industry-bar").style.width = `${Math.min(100, industry.total ? (industry.completed / industry.total) * 100 : 0)}%`;
+  if ($("#overseas-bar")) $("#overseas-bar").style.width = `${Math.min(100, overseas.total ? (overseas.completed / overseas.total) * 100 : 0)}%`;
+  if ($("#pipeline-note")) {
+    $("#pipeline-note").textContent = active
+      ? "本机 Python 正在分批采集（已缓存有效批次自动跳过）"
+      : `指数 ${idx.completed}/${idx.total}｜行业窗口 ${industryWindow}，过期 ${industry.stale || 0} 批｜海外窗口 ${overseasWindow}，过期 ${overseas.stale || 0} 批｜国际新闻 ${geopolitics.completed}/${geopolitics.total}`;
+  }
+  if ($("#job-status")) {
+    $("#job-status").textContent = active
+      ? `${active.job_type === "industry" ? "行业" : active.job_type === "overseas" ? "海外" : active.job_type === "premarket" ? "全市场总控" : active.job_type === "indexes" ? "指数" : "新闻"} · ${active.message} · ${active.completed_batches}/${active.total_batches}`
+      : `当前窗口待命 · 指数 ${idx.completed}/${idx.total} · 行业 ${industry.completed}/${industry.total} · 海外 ${overseas.completed}/${overseas.total} · 新闻 ${geopolitics.completed}/${geopolitics.total}`;
+  }
 
   const pill = $("#topbar-pipeline-pill");
   if (pill) {
@@ -835,13 +971,15 @@ function renderPipeline() {
       : `行业 ${industry.completed}/${industry.total} · 海外 ${overseas.completed}/${overseas.total}`;
   }
 
-  $("#generate-report").disabled = !!active;
-  $("#run-premarket").disabled = !!active;
-  $("#run-indexes").disabled = !!active;
-  $("#run-industry").disabled = !!active;
-  $("#run-overseas").disabled = !!active;
-  $("#stop-job").hidden = !active;
-  $("#stop-job").dataset.jobId = active?.id || "";
+  if ($("#generate-report")) $("#generate-report").disabled = !!active;
+  if ($("#run-premarket")) $("#run-premarket").disabled = !!active;
+  if ($("#run-indexes")) $("#run-indexes").disabled = !!active;
+  if ($("#run-industry")) $("#run-industry").disabled = !!active;
+  if ($("#run-overseas")) $("#run-overseas").disabled = !!active;
+  if ($("#stop-job")) {
+    $("#stop-job").hidden = !active;
+    $("#stop-job").dataset.jobId = active?.id || "";
+  }
 }
 
 function renderDataSource() {
@@ -869,10 +1007,14 @@ async function refreshPipeline(force = false) {
 }
 
 async function startJob(jobType) {
+  const refreshMode = $("#ov-refresh-mode")?.value || "smart";
   try {
-    await api("/api/jobs/start", { method: "POST", body: JSON.stringify({ job_type: jobType }) });
+    await api("/api/jobs/start", {
+      method: "POST",
+      body: JSON.stringify({ job_type: jobType, refresh_mode: refreshMode, force: refreshMode === "force_all" }),
+    });
     await refreshPipeline(true);
-    toast(`${jobType === "premarket" ? "盘前数据更新" : jobType === "indexes" ? "指数" : jobType === "industry" ? "行业" : "海外"}后台任务已启动`);
+    toast(`${jobType === "premarket" ? "全市场 19 批分层更新" : jobType === "indexes" ? "指数" : jobType === "industry" ? "行业" : "海外"}后台任务已启动`);
   } catch (error) {
     toast(error.message, true);
   }
@@ -916,13 +1058,15 @@ async function deleteEastmoneyKey() {
 }
 
 function renderReports() {
+  renderLegacyReportDropdown(state.reports || []);
+  if (!$("#report-list")) return;
   const q = ($("#report-search")?.value || "").trim().toLowerCase();
   const frequency = $("#report-frequency")?.value || "";
   const list = state.reports.filter((report) => {
     const haystack = [report.title, report.report_date, report.source, report.analysis_mode, report.summary].join(" ").toLowerCase();
     return (!q || haystack.includes(q)) && (!frequency || report.frequency === frequency);
   });
-  $("#report-count").textContent = list.length;
+  if ($("#report-count")) $("#report-count").textContent = list.length;
   $("#report-list").innerHTML = list.map((report) => `
     <div class="report-item ${state.activeReport === report.id ? "active" : ""}" data-id="${report.id}">
       <div class="date">${esc(formatReportTime(report.generated_at || report.report_date))}</div>
@@ -935,6 +1079,7 @@ function renderReports() {
 }
 
 async function openReport(id) {
+  if (!$("#report-markdown")) return openLegacyReportInOverview(id);
   try {
     const report = await api(`/api/reports/${id}`);
     state.activeReport = id;
@@ -983,15 +1128,18 @@ async function generateReport() {
 }
 
 async function deleteReport() {
-  const id = Number($("#delete-report").dataset.reportId);
+  const id = Number($("#delete-report")?.dataset.reportId);
   if (!id) return;
   if (!window.confirm("删除后报告将移入本地回收目录，确定继续吗？")) return;
   try {
     const result = await api(`/api/reports/${id}`, { method:'DELETE' });
     state.reports = result.reports;
-    const next = state.reports[0];
-    if (next) await openReport(next.id);
-    else clearReport();
+    renderReports();
+    if (state.overview?.syntheses?.length) {
+      renderOverviewSynthesis(state.overview.syntheses[0]);
+    } else if (state.reports.length) {
+      await openLegacyReportInOverview(state.reports[0].id);
+    }
     toast("报告已移入本地回收目录");
   } catch (error) {
     toast(error.message, true);
@@ -1044,6 +1192,7 @@ async function generateStockReport() {
   const readerProfile = $("#stock-reader-profile").value;
   const documentMode = $("#stock-document-mode").value;
   const researchMode = $("#stock-research-mode").value;
+  const refreshMode = $("#stock-refresh-mode")?.value || "smart";
   const focus = $("#stock-focus").value.trim();
   const button = $("#generate-stock-report");
   const statusEl = $("#stock-run-status");
@@ -1054,7 +1203,7 @@ async function generateStockReport() {
   if (statusEl) {
     statusEl.hidden = false;
     statusEl.style.color = "";
-    statusEl.textContent = `正在为「${stockCode}」采集实时数据与财报并调用模型分析…`;
+    statusEl.textContent = `正在为「${stockCode}」按分层策略采集数据与公告并调用模型分析…`;
   }
   try {
     const run = await startFreshResearch("stock", {
@@ -1063,6 +1212,7 @@ async function generateStockReport() {
       reader_profile_id: readerProfile,
       document_mode: documentMode,
       research_mode: researchMode,
+      refresh_mode: refreshMode,
       focus,
     }, button);
     state.stock_reports = await api("/api/stocks/reports");
@@ -1080,7 +1230,7 @@ async function generateStockReport() {
     toast(error.message, true);
   } finally {
     button.disabled = false;
-    button.textContent = "重新采集并生成个股研究";
+    button.textContent = "采集并生成个股研究";
   }
 }
 
@@ -1182,6 +1332,7 @@ async function generateIndustryReport() {
   const chainName = $("#chain-name").value.trim();
   const depth = $("#chain-depth").value;
   const profile = $("#industry-profile").value;
+  const refreshMode = $("#industry-refresh-mode")?.value || "smart";
   const focus = $("#chain-focus").value.trim();
   const button = $("#generate-industry-report");
   const statusEl = $("#industry-run-status");
@@ -1192,10 +1343,10 @@ async function generateIndustryReport() {
   if (statusEl) {
     statusEl.hidden = false;
     statusEl.style.color = "";
-    statusEl.textContent = `正在为「${chainName}」采集行业与海外数据并调用模型推演…`;
+    statusEl.textContent = `正在为「${chainName}」按分层策略采集行业/新闻数据并调用模型推演…`;
   }
   try {
-    const run = await startFreshResearch("industry", { chain_name: chainName, depth, profile_id: profile, focus }, button);
+    const run = await startFreshResearch("industry", { chain_name: chainName, depth, profile_id: profile, refresh_mode: refreshMode, focus }, button);
     state.industry_reports = await api("/api/industry/reports");
     renderIndustryReports();
     await openIndustryReport(run.report_id);
@@ -1211,7 +1362,7 @@ async function generateIndustryReport() {
     toast(error.message, true);
   } finally {
     button.disabled = false;
-    button.textContent = "重新采集并生成产业链研究";
+    button.textContent = "采集并生成产业链研究";
   }
 }
 
@@ -1379,32 +1530,46 @@ function updateProfileEngine() {
 function renderProfiles() {
   const enabled = state.profiles.filter((profile) => profile.enabled);
   const options = enabled.map((profile) => `<option value="${esc(profile.id)}">${esc(profile.name)}${profile.model ? ` · ${esc(profile.model)}` : ""}</option>`).join("");
-  const chatSelected = $("#chat-profile").value;
-  const reportSelected = $("#report-profile").value || state.settings.report_profile_id || "agy-local";
+  const chatSelected = $("#chat-profile")?.value;
+  const reportSelected = $("#report-profile")?.value || state.settings.report_profile_id || "agy-local";
   const ovSelected = $("#ov-profile")?.value || "agy-local";
-  const stockSelected = $("#stock-profile").value || reportSelected;
-  const stockReaderSelected = $("#stock-reader-profile").value || stockSelected || reportSelected;
-  const industrySelected = $("#industry-profile").value || reportSelected;
-  const attributionSelected = $("#attribution-profile").value || reportSelected;
-  const sessionProfile = $("#research-session-profile").value || "agy-local";
-  $("#research-session-profile").innerHTML = options;
-  if (enabled.some((p) => p.id === sessionProfile)) $("#research-session-profile").value = sessionProfile;
+  const stockSelected = $("#stock-profile")?.value || reportSelected;
+  const stockReaderSelected = $("#stock-reader-profile")?.value || stockSelected || reportSelected;
+  const industrySelected = $("#industry-profile")?.value || reportSelected;
+  const attributionSelected = $("#attribution-profile")?.value || reportSelected;
+  const sessionProfile = $("#research-session-profile")?.value || "agy-local";
+  if ($("#research-session-profile")) {
+    $("#research-session-profile").innerHTML = options;
+    if (enabled.some((p) => p.id === sessionProfile)) $("#research-session-profile").value = sessionProfile;
+  }
   if ($("#ov-profile")) {
     $("#ov-profile").innerHTML = options;
     if (enabled.some((p) => p.id === ovSelected)) $("#ov-profile").value = ovSelected;
   }
-  $("#chat-profile").innerHTML = options;
-  $("#report-profile").innerHTML = options;
-  $("#stock-reader-profile").innerHTML = options;
-  $("#stock-profile").innerHTML = options;
-  $("#industry-profile").innerHTML = options;
-  $("#attribution-profile").innerHTML = options;
-  if (enabled.some((profile) => profile.id === chatSelected)) $("#chat-profile").value = chatSelected;
-  if (enabled.some((profile) => profile.id === reportSelected)) $("#report-profile").value = reportSelected;
-  if (enabled.some((profile) => profile.id === stockReaderSelected)) $("#stock-reader-profile").value = stockReaderSelected;
-  if (enabled.some((profile) => profile.id === stockSelected)) $("#stock-profile").value = stockSelected;
-  if (enabled.some((profile) => profile.id === industrySelected)) $("#industry-profile").value = industrySelected;
-  if (enabled.some((profile) => profile.id === attributionSelected)) $("#attribution-profile").value = attributionSelected;
+  if ($("#chat-profile")) {
+    $("#chat-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === chatSelected)) $("#chat-profile").value = chatSelected;
+  }
+  if ($("#report-profile")) {
+    $("#report-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === reportSelected)) $("#report-profile").value = reportSelected;
+  }
+  if ($("#stock-reader-profile")) {
+    $("#stock-reader-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === stockReaderSelected)) $("#stock-reader-profile").value = stockReaderSelected;
+  }
+  if ($("#stock-profile")) {
+    $("#stock-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === stockSelected)) $("#stock-profile").value = stockSelected;
+  }
+  if ($("#industry-profile")) {
+    $("#industry-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === industrySelected)) $("#industry-profile").value = industrySelected;
+  }
+  if ($("#attribution-profile")) {
+    $("#attribution-profile").innerHTML = options;
+    if (enabled.some((profile) => profile.id === attributionSelected)) $("#attribution-profile").value = attributionSelected;
+  }
   $("#profile-list").innerHTML = state.profiles.map((profile) => {
     const isLocal = profile.api_style === "codex_cli" || profile.api_style === "agy_cli";
     const statusText = isLocal ? "● 本机账户" : profile.key_present ? "● 已配置" : "○ 无密钥";
@@ -1680,28 +1845,35 @@ function bindEvents() {
     if (viewMeta[hash]) switchView(hash, false);
   });
 
-  $("#report-search").oninput = renderReports;
-  $("#report-frequency").onchange = renderReports;
+  if ($("#report-search")) $("#report-search").oninput = renderReports;
+  if ($("#report-frequency")) $("#report-frequency").onchange = renderReports;
   $("#stock-search").oninput = renderStockReports;
   $("#industry-search").oninput = renderIndustryReports;
 
-  $("#sync-reports").onclick = async () => {
-    try {
-      const result = await api("/api/reports/sync", { method: "POST", body: "{}" });
-      state.reports = result.reports;
-      renderReports();
-      toast(`已同步：新增 ${result.result.imported}，更新 ${result.result.updated}`);
-    } catch (error) {
-      toast(error.message, true);
-    }
-  };
+  if ($("#sync-reports")) {
+    $("#sync-reports").onclick = async () => {
+      try {
+        const result = await api("/api/reports/sync", { method: "POST", body: "{}" });
+        state.reports = result.reports;
+        renderReports();
+        toast(`已同步：新增 ${result.result.imported}，更新 ${result.result.updated}`);
+      } catch (error) {
+        toast(error.message, true);
+      }
+    };
+  }
 
-  $("#generate-report").onclick = generateReport;
+  if ($("#generate-report")) $("#generate-report").onclick = generateReport;
   $("#open-etf-window").onclick = () => window.open(state.etfUrl, "_blank", "noopener,noreferrer");
   $("#retry-etf-panel").onclick = () => ensureEtfPanel(true);
   $("#ov-refresh").onclick = () => loadOverview(true);
   $("#ov-synthesize").onclick = synthesizeOverview;
   $("#ov-copy-synth").onclick = () => copyMarkdown(state.activeSynthMarkdown, "综合研判");
+  if ($("#ov-legacy-report-history")) {
+    $("#ov-legacy-report-history").onchange = (event) => {
+      if (event.target.value) openLegacyReportInOverview(event.target.value);
+    };
+  }
   $("#ov-jump-etf").onclick = () => switchView("etf");
   $("#ov-toggle-omo-form").onclick = () => {
     const f = $("#ov-omo-form");
@@ -1824,8 +1996,8 @@ function bindEvents() {
       toast(err.message, true);
     }
   };
-  $("#copy-report").onclick = () => copyMarkdown(state.activeReportMarkdown, "盘前报告");
-  $("#delete-report").onclick = deleteReport;
+  if ($("#copy-report")) $("#copy-report").onclick = () => copyMarkdown(state.activeReportMarkdown, "历史归档报告");
+  if ($("#delete-report")) $("#delete-report").onclick = deleteReport;
   $("#generate-stock-report").onclick = generateStockReport;
   $("#copy-stock-report").onclick = () => copyMarkdown(state.activeStockMarkdown, "个股报告");
   $("#upload-stock-document").onclick = uploadStockDocument;
@@ -1835,11 +2007,11 @@ function bindEvents() {
   $("#generate-attribution").onclick = generateAttribution;
   $("#attribution-trade").onchange = (event) => syncAttributionForTrade(event.target.value);
 
-  $("#run-premarket").onclick = () => startJob("premarket");
-  $("#run-indexes").onclick = () => startJob("indexes");
-  $("#run-industry").onclick = () => startJob("industry");
-  $("#run-overseas").onclick = () => startJob("overseas");
-  $("#stop-job").onclick = stopJob;
+  if ($("#run-premarket")) $("#run-premarket").onclick = () => startJob("premarket");
+  if ($("#run-indexes")) $("#run-indexes").onclick = () => startJob("indexes");
+  if ($("#run-industry")) $("#run-industry").onclick = () => startJob("industry");
+  if ($("#run-overseas")) $("#run-overseas").onclick = () => startJob("overseas");
+  if ($("#stop-job")) $("#stop-job").onclick = stopJob;
 
   $("#new-conversation").onclick = () => {
     state.activeConversation = null;
@@ -1956,7 +2128,6 @@ async function boot() {
     renderResearchSessions();
     renderConversations();
     renderIdeas();
-    if (state.reports.length) openReport(state.reports[0].id);
     if (state.stock_reports.length) openStockReport(state.stock_reports[0].id);
     if (state.industry_reports.length) openIndustryReport(state.industry_reports[0].id);
     if (state.attributions.length) openAttribution(state.attributions[0].id);

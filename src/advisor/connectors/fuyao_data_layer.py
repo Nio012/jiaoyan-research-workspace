@@ -21,8 +21,15 @@ from zoneinfo import ZoneInfo
 import requests
 
 from advisor.connectors.research_mcp import MCPError, ResearchMCP, discover
-
-SHANGHAI = ZoneInfo("Asia/Shanghai")
+from advisor.web.data_freshness import (
+    SHANGHAI,
+    a_share_market_phase,
+    can_reuse_tier1_a_share,
+    can_reuse_tier2_daily_release,
+    can_reuse_tier3_overseas,
+    normalize_refresh_mode,
+    shanghai_now,
+)
 
 CORE_INDICES: tuple[tuple[str, str, str], ...] = (
     ("000001.SH", "上证指数", "大盘"),
@@ -43,9 +50,9 @@ POLICY_KEYWORDS = (
 _CACHE_LOCK = threading.Lock()
 _FETCH_LOCK = threading.Lock()
 _MACRO_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-_MACRO_TTL_SECONDS = 180.0
 _MACRO_FORCE_COOLDOWN_SECONDS = 15.0
-THERMOMETER_VERSION = "2.1"
+_NEWS_DEBOUNCE_SECONDS = 30.0
+THERMOMETER_VERSION = "2.2"
 
 
 def _to_float(value: Any) -> float | None:
@@ -425,23 +432,38 @@ def _extract_hot_stocks(a_share_client: ResearchMCP) -> list[str]:
         return []
 
 
+def _section_fetched_at(base_payload: dict[str, Any], section: str) -> str:
+    meta = base_payload.get("section_meta") or {}
+    entry = meta.get(section) or {}
+    return str(entry.get("fetched_at") or base_payload.get("fetched_at") or "")
+
+
 def fetch_macro_thermometer(
     *,
     force: bool = False,
+    refresh_mode: str | None = None,
     bypass_cooldown: bool = False,
     home=None,
     db=None,
     project_root: Path | None = None,
+    now: datetime | str | None = None,
 ) -> dict[str, Any]:
-    """Fetch Dual-Thermometer payload (Broad Macro/PBOC OMO/Global + A-Share Sentiment/Leverage)."""
+    """Fetch Dual-Thermometer payload with market-session-aware tiered caching.
+
+    - Tier 0 (policy_news): always refreshed per run (30s anti-double-click debounce).
+    - Tier 1 (indices, limit-up sentiment): short intraday TTL, frozen after A-share close (15:05).
+    - Tier 2 (PBOC OMO, Margin RZRQ, CN/US Bonds): reused once latest scheduled release date is loaded.
+    - Tier 3 (VIX/DXY/USDCNY/US10Y): NY weekend freeze + 15-min weekday TTL; missing keys retried individually.
+    """
+    mode = normalize_refresh_mode(refresh_mode, force=force)
     now_mono = time.monotonic()
     with _CACHE_LOCK:
         cached = _MACRO_CACHE["data"]
         age = now_mono - _MACRO_CACHE["ts"]
-        if cached is not None:
-            if not force and age < _MACRO_TTL_SECONDS:
+        if cached is not None and not bypass_cooldown:
+            if mode == "force_all" and age < _MACRO_FORCE_COOLDOWN_SECONDS:
                 return copy.deepcopy(cached)
-            if force and not bypass_cooldown and age < _MACRO_FORCE_COOLDOWN_SECONDS:
+            if mode != "force_all" and age < _NEWS_DEBOUNCE_SECONDS and now is None:
                 return copy.deepcopy(cached)
 
     with _FETCH_LOCK:
@@ -449,50 +471,92 @@ def fetch_macro_thermometer(
         with _CACHE_LOCK:
             cached = _MACRO_CACHE["data"]
             age = now_mono - _MACRO_CACHE["ts"]
-            if cached is not None:
-                if not force and age < _MACRO_TTL_SECONDS:
+            if cached is not None and not bypass_cooldown:
+                if mode == "force_all" and age < _MACRO_FORCE_COOLDOWN_SECONDS:
                     return copy.deepcopy(cached)
-                if force and not bypass_cooldown and age < _MACRO_FORCE_COOLDOWN_SECONDS:
+                if mode != "force_all" and age < _NEWS_DEBOUNCE_SECONDS and now is None:
                     return copy.deepcopy(cached)
-        return _fetch_macro_thermometer_uncached(home=home, db=db, project_root=project_root)
+        return _fetch_macro_thermometer_tiered(
+            refresh_mode=mode,
+            home=home,
+            db=db,
+            project_root=project_root,
+            now=now,
+        )
 
 
-def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path | None = None) -> dict[str, Any]:
+def _fetch_macro_thermometer_tiered(
+    *,
+    refresh_mode: str = "smart",
+    home=None,
+    db=None,
+    project_root: Path | None = None,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
     now_mono = time.monotonic()
+    current_dt = shanghai_now(now)
+    fetched_at = current_dt.isoformat(timespec="seconds")
+    phase_info = a_share_market_phase(current_dt)
 
     history_rows = db.list_macro_snapshots(limit=260) if db is not None and hasattr(db, "list_macro_snapshots") else []
-    prev_payload = history_rows[0]["payload"] if history_rows else {}
+    db_prev = history_rows[0]["payload"] if history_rows else {}
+    with _CACHE_LOCK:
+        mem_prev = copy.deepcopy(_MACRO_CACHE["data"]) if isinstance(_MACRO_CACHE.get("data"), dict) else {}
+
+    # Prefer the fresher payload between in-memory cache and persisted SQLite snapshot.
+    prev_payload = mem_prev if str(mem_prev.get("fetched_at") or "") >= str(db_prev.get("fetched_at") or "") else db_prev
 
     configs = discover(home=home)
-    fetched_at = datetime.now(SHANGHAI).isoformat(timespec="seconds")
-    indices_rows: list[dict[str, Any]] = []
     gaps: list[str] = []
     sources: list[str] = []
+    section_meta: dict[str, dict[str, Any]] = {}
 
-    # --- A. Tonghuashun fuyao indices & sentiment ---
-    if "fuyao-a-share-index" in configs:
-        try:
-            idx_client = ResearchMCP(configs["fuyao-a-share-index"], timeout=10)
-            codes = ",".join(item[0] for item in CORE_INDICES)
-            resp = idx_client.call("get_a_share_index_prices_snapshot", {"thscodes": codes})
-            items = {row.get("thscode"): row for row in ((resp.get("data") or {}).get("item") or []) if isinstance(row, dict)}
-            for code, name, group in CORE_INDICES:
-                row = items.get(code) or {}
-                turnover_raw = _to_float(row.get("turnover"))
-                indices_rows.append({
-                    "code": code,
-                    "name": name,
-                    "group": group,
-                    "last_price": _to_float(row.get("last_price")),
-                    "change_pct": _to_float(row.get("price_change_ratio_pct")),
-                    "turnover_yi": round(turnover_raw / 1e8, 2) if turnover_raw is not None else None,
-                })
-            sources.append("同花顺指数 MCP")
-        except (MCPError, Exception) as exc:
-            gaps.append(f"同花顺指数快照获取失败：{exc}")
-    if not indices_rows and prev_payload.get("indices"):
-        indices_rows = prev_payload["indices"]
-        gaps.append("同花顺指数暂回退至最近成功快照")
+    def _record_audit(key: str, label: str, tier: str, status: str, reason: str, ts: str) -> None:
+        section_meta[key] = {
+            "label": label,
+            "tier": tier,
+            "status": status,  # fetched | reused | fallback | missing
+            "reason": reason,
+            "fetched_at": ts,
+        }
+
+    # --- A1. Tonghuashun fuyao indices (Tier 1: A-share market hours) ---
+    prev_indices = prev_payload.get("indices") if isinstance(prev_payload.get("indices"), list) else []
+    prev_indices_ts = _section_fetched_at(prev_payload, "indices")
+    reuse_idx, idx_reason = can_reuse_tier1_a_share(prev_indices_ts, current_dt, refresh_mode=refresh_mode)
+    indices_rows: list[dict[str, Any]] = []
+    if reuse_idx and len(prev_indices) >= len(CORE_INDICES) and any(r.get("last_price") is not None for r in prev_indices):
+        indices_rows = copy.deepcopy(prev_indices)
+        sources.append("同花顺指数 MCP（收盘/时段缓存）")
+        _record_audit("indices", "A 股核心指数", "Tier 1", "reused", idx_reason, prev_indices_ts)
+    else:
+        if "fuyao-a-share-index" in configs:
+            try:
+                idx_client = ResearchMCP(configs["fuyao-a-share-index"], timeout=10)
+                codes = ",".join(item[0] for item in CORE_INDICES)
+                resp = idx_client.call("get_a_share_index_prices_snapshot", {"thscodes": codes})
+                items = {row.get("thscode"): row for row in ((resp.get("data") or {}).get("item") or []) if isinstance(row, dict)}
+                for code, name, group in CORE_INDICES:
+                    row = items.get(code) or {}
+                    turnover_raw = _to_float(row.get("turnover"))
+                    indices_rows.append({
+                        "code": code,
+                        "name": name,
+                        "group": group,
+                        "last_price": _to_float(row.get("last_price")),
+                        "change_pct": _to_float(row.get("price_change_ratio_pct")),
+                        "turnover_yi": round(turnover_raw / 1e8, 2) if turnover_raw is not None else None,
+                    })
+                sources.append("同花顺指数 MCP")
+                _record_audit("indices", "A 股核心指数", "Tier 1", "fetched", idx_reason, fetched_at)
+            except (MCPError, Exception) as exc:
+                gaps.append(f"同花顺指数快照获取失败：{exc}")
+        if not indices_rows and prev_indices:
+            indices_rows = copy.deepcopy(prev_indices)
+            gaps.append("同花顺指数暂回退至最近成功快照")
+            _record_audit("indices", "A 股核心指数", "Tier 1", "fallback", "实时拉取失败，回退最近快照", prev_indices_ts)
+        elif not indices_rows:
+            _record_audit("indices", "A 股核心指数", "Tier 1", "missing", "未配置或返回为空", "")
 
     by_code = {row["code"]: row for row in indices_rows}
     sh_turn = (by_code.get("000001.SH") or {}).get("turnover_yi")
@@ -508,6 +572,10 @@ def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path 
     small_vs_large = _spread("000852.SH", "000300.SH")
     star_vs_hs300 = _spread("000688.SH", "000300.SH")
 
+    # --- A2. Tonghuashun limit-up/sentiment (Tier 1: A-share market hours) ---
+    prev_sent = prev_payload.get("sentiment") if isinstance(prev_payload.get("sentiment"), dict) else {}
+    prev_sent_ts = _section_fetched_at(prev_payload, "sentiment")
+    reuse_sent, sent_reason = can_reuse_tier1_a_share(prev_sent_ts, current_dt, refresh_mode=refresh_mode)
     sentiment: dict[str, Any] = {
         "trade_date": "",
         "limit_up_count": None,
@@ -517,74 +585,76 @@ def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path 
         "max_ladder": None,
         "hot_stocks": [],
     }
-    if "fuyao-a-share" in configs:
-        try:
-            a_client = ResearchMCP(configs["fuyao-a-share"], timeout=10)
-            lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", None)
-            ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", None)
-            lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", None)
-            trade_date = datetime.now(SHANGHAI).strftime("%Y-%m-%d")
-            date_ms = None
-            if (lu or 0) == 0 and (ld or 0) == 0:
-                date_ms, trade_date = _latest_trading_date_ms(a_client)
-                lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", date_ms)
-                ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", date_ms)
-                lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", date_ms)
-            seal_rate = round(lu / (lu + lb) * 100, 1) if (lu is not None and lb is not None and (lu + lb) > 0) else None
-            max_ladder = _extract_max_ladder(a_client, date_ms)
-            hot_stocks = _extract_hot_stocks(a_client)
-            sentiment = {
-                "trade_date": trade_date,
-                "limit_up_count": lu,
-                "limit_down_count": ld,
-                "limit_break_count": lb,
-                "seal_rate_pct": seal_rate,
-                "max_ladder": max_ladder,
-                "hot_stocks": hot_stocks,
-            }
-            sources.append("同花顺 A股 MCP")
-        except Exception as exc:
-            gaps.append(f"同花顺涨跌停情绪池获取失败：{exc}")
-    if sentiment["limit_up_count"] is None and isinstance(prev_payload.get("sentiment"), dict):
-        sentiment = {**sentiment, **prev_payload["sentiment"]}
+    if reuse_sent and prev_sent.get("limit_up_count") is not None:
+        sentiment = {**sentiment, **copy.deepcopy(prev_sent)}
+        sources.append("同花顺 A股 MCP（收盘/时段缓存）")
+        _record_audit("sentiment", "涨跌停与情绪池", "Tier 1", "reused", sent_reason, prev_sent_ts)
+    else:
+        if "fuyao-a-share" in configs:
+            try:
+                a_client = ResearchMCP(configs["fuyao-a-share"], timeout=10)
+                lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", None)
+                ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", None)
+                lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", None)
+                trade_date = current_dt.strftime("%Y-%m-%d")
+                date_ms = None
+                if (lu or 0) == 0 and (ld or 0) == 0:
+                    date_ms, trade_date = _latest_trading_date_ms(a_client)
+                    lu = _pool_total(a_client, "get_a_share_special_data_limit_up_pool", date_ms)
+                    ld = _pool_total(a_client, "get_a_share_special_data_limit_down_pool", date_ms)
+                    lb = _pool_total(a_client, "get_a_share_special_data_limit_break_pool", date_ms)
+                seal_rate = round(lu / (lu + lb) * 100, 1) if (lu is not None and lb is not None and (lu + lb) > 0) else None
+                max_ladder = _extract_max_ladder(a_client, date_ms)
+                hot_stocks = _extract_hot_stocks(a_client)
+                sentiment = {
+                    "trade_date": trade_date,
+                    "limit_up_count": lu,
+                    "limit_down_count": ld,
+                    "limit_break_count": lb,
+                    "seal_rate_pct": seal_rate,
+                    "max_ladder": max_ladder,
+                    "hot_stocks": hot_stocks,
+                }
+                sources.append("同花顺 A股 MCP")
+                _record_audit("sentiment", "涨跌停与情绪池", "Tier 1", "fetched", sent_reason, fetched_at)
+            except Exception as exc:
+                gaps.append(f"同花顺涨跌停情绪池获取失败：{exc}")
+        if sentiment["limit_up_count"] is None and prev_sent:
+            sentiment = {**sentiment, **copy.deepcopy(prev_sent)}
+            _record_audit("sentiment", "涨跌停与情绪池", "Tier 1", "fallback", "实时拉取失败，回退最近快照", prev_sent_ts)
+        elif sentiment["limit_up_count"] is None:
+            _record_audit("sentiment", "涨跌停与情绪池", "Tier 1", "missing", "未配置或返回为空", "")
 
-    # --- B. Broad Macro (parallelized for low latency): CN/US Bonds, VIX/DXY/CNY, PBOC OMO, Margin, Policy News ---
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        f_bonds = pool.submit(_fetch_bond_yields)
-        f_global = pool.submit(_fetch_global_market_anchors)
-        f_margin = pool.submit(_fetch_margin_rzrq)
-        f_omo = pool.submit(_fetch_pboc_omo_auto)
-        f_news = pool.submit(_fetch_policy_news, project_root)
-        bonds = f_bonds.result()
-        global_anchors = f_global.result()
-        margin = f_margin.result()
-        pboc_omo = f_omo.result()
-        policy_news = f_news.result()
+    # --- B. Broad Macro & News (Tier-aware parallel fetch: only fetch stale/missing items + ALWAYS fetch Tier 0 news) ---
+    prev_bm = prev_payload.get("broad_macro") if isinstance(prev_payload.get("broad_macro"), dict) else {}
+    prev_ms = prev_payload.get("market_sentiment") if isinstance(prev_payload.get("market_sentiment"), dict) else {}
 
-    if not bonds and isinstance((prev_payload.get("broad_macro") or {}).get("bonds"), dict):
-        bonds = {**(prev_payload["broad_macro"]["bonds"]), "cached_fallback": True}
-    elif bonds:
-        sources.append("东方财富中美国债")
+    prev_bonds = prev_bm.get("bonds") if isinstance(prev_bm.get("bonds"), dict) else {}
+    prev_bonds_ts = _section_fetched_at(prev_payload, "bonds")
+    reuse_bonds, bonds_reason = can_reuse_tier2_daily_release(
+        prev_bonds.get("date"), prev_bonds_ts, current_dt, kind="bonds", refresh_mode=refresh_mode
+    )
+    need_bonds = not (reuse_bonds and prev_bonds.get("cn10y") is not None)
 
-    prev_global = (prev_payload.get("broad_macro") or {}).get("global_anchors") or {}
-    for k in ("vix", "dxy", "usdcny", "us10y_yf"):
-        if k not in global_anchors and k in prev_global:
-            global_anchors[k] = {**prev_global[k], "cached_fallback": True}
-    if global_anchors:
-        sources.append("海外定价锚 (VIX/DXY/CNY)")
+    prev_global = prev_bm.get("global_anchors") if isinstance(prev_bm.get("global_anchors"), dict) else {}
+    prev_global_ts = _section_fetched_at(prev_payload, "global_anchors")
+    reuse_global, global_reason = can_reuse_tier3_overseas(
+        prev_global_ts, current_dt, continuous=True, refresh_mode=refresh_mode
+    )
+    all_global_present = all(
+        isinstance(prev_global.get(k), dict) and prev_global[k].get("value") is not None and not prev_global[k].get("cached_fallback")
+        for k in ("vix", "dxy", "usdcny")
+    )
+    need_global = not (reuse_global and all_global_present)
 
-    # Cross-fill US10Y if bond API missed it
-    if bonds.get("us10y") is None and (global_anchors.get("us10y_yf") or {}).get("value") is not None:
-        bonds["us10y"] = global_anchors["us10y_yf"]["value"]
-        if bonds.get("cn10y") is not None:
-            bonds["cn_us_spread_bp"] = round((bonds["cn10y"] - bonds["us10y"]) * 100, 1)
+    prev_margin = prev_ms.get("margin") if isinstance(prev_ms.get("margin"), dict) else {}
+    prev_margin_ts = _section_fetched_at(prev_payload, "margin")
+    reuse_margin, margin_reason = can_reuse_tier2_daily_release(
+        prev_margin.get("date"), prev_margin_ts, current_dt, kind="margin", refresh_mode=refresh_mode
+    )
+    need_margin = not (reuse_margin and prev_margin.get("total_balance_yi") is not None)
 
-    if not margin and isinstance((prev_payload.get("market_sentiment") or {}).get("margin"), dict):
-        margin = {**(prev_payload["market_sentiment"]["margin"]), "cached_fallback": True}
-    elif margin:
-        sources.append("东方财富两融")
-
-    # PBOC OMO Reverse Repo Net Injection (manual override / auto parsed / cached)
+    # Check manual PBOC OMO calibration before deciding whether auto fetch is needed
     manual_omo = None
     if db is not None and hasattr(db, "get_setting"):
         raw_manual = db.get_setting("pboc_omo_latest", "")
@@ -593,26 +663,134 @@ def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path 
                 manual_omo = json.loads(raw_manual)
             except json.JSONDecodeError:
                 manual_omo = None
-    if manual_omo and (not pboc_omo or str(manual_omo.get("date") or "") >= str(pboc_omo.get("date") or "")):
-        pboc_omo = manual_omo
-    if not pboc_omo and isinstance((prev_payload.get("broad_macro") or {}).get("pboc_omo"), dict):
-        pboc_omo = {**(prev_payload["broad_macro"]["pboc_omo"]), "cached_fallback": True}
-    if not pboc_omo:
-        pboc_omo = {
-            "date": "",
-            "injection_yi": None,
-            "maturity_yi": None,
-            "net_injection_yi": None,
-            "rate_pct": None,
-            "headline": "当日央行公开市场逆回购净投放暂未抓到，可在卡片点击「校准 OMO 净投放」手动补录",
-            "source": "待采集/待校准",
-        }
-        gaps.append("央行公开市场逆回购（OMO）当日净投放未抓到，支持页面一键校准")
-    else:
-        sources.append("央行 OMO 逆回购")
 
-    if not policy_news and (prev_payload.get("broad_macro") or {}).get("policy_news"):
-        policy_news = prev_payload["broad_macro"]["policy_news"]
+    prev_omo = prev_bm.get("pboc_omo") if isinstance(prev_bm.get("pboc_omo"), dict) else {}
+    best_cached_omo = manual_omo if (manual_omo and str(manual_omo.get("date") or "") >= str(prev_omo.get("date") or "")) else prev_omo
+    prev_omo_ts = _section_fetched_at(prev_payload, "pboc_omo")
+    reuse_omo, omo_reason = can_reuse_tier2_daily_release(
+        (best_cached_omo or {}).get("date"), prev_omo_ts, current_dt, kind="pboc_omo", refresh_mode=refresh_mode
+    )
+    need_omo = not (reuse_omo and (best_cached_omo or {}).get("net_injection_yi") is not None)
+
+    # Tier 0: Policy news is ALWAYS fetched fresh on every uncached run (even in news_only mode).
+    bonds: dict[str, Any] = {}
+    global_anchors: dict[str, Any] = {}
+    margin: dict[str, Any] = {}
+    pboc_omo: dict[str, Any] | None = None
+    policy_news: list[dict[str, Any]] = []
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_bonds = pool.submit(_fetch_bond_yields) if need_bonds else None
+        f_global = pool.submit(_fetch_global_market_anchors) if need_global else None
+        f_margin = pool.submit(_fetch_margin_rzrq) if need_margin else None
+        f_omo = pool.submit(_fetch_pboc_omo_auto) if need_omo else None
+        f_news = pool.submit(_fetch_policy_news, project_root)
+
+        if f_bonds is not None:
+            bonds = f_bonds.result() or {}
+        if f_global is not None:
+            global_anchors = f_global.result() or {}
+        if f_margin is not None:
+            margin = f_margin.result() or {}
+        if f_omo is not None:
+            pboc_omo = f_omo.result()
+        policy_news = f_news.result() or []
+
+    # Reconcile Bonds
+    if not need_bonds:
+        bonds = copy.deepcopy(prev_bonds)
+        bonds.pop("cached_fallback", None)
+        sources.append("东方财富中美国债（日频缓存）")
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "reused", bonds_reason, prev_bonds_ts)
+    elif bonds:
+        sources.append("东方财富中美国债")
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "fetched", bonds_reason, fetched_at)
+    elif prev_bonds:
+        bonds = {**copy.deepcopy(prev_bonds), "cached_fallback": True}
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "fallback", "拉取失败，回退历史缓存", prev_bonds_ts)
+    else:
+        _record_audit("bonds", "中美国债收益率", "Tier 2", "missing", "未获取到国债数据", "")
+
+    # Reconcile Global Anchors
+    if not need_global:
+        global_anchors = copy.deepcopy(prev_global)
+        sources.append("海外定价锚（时段缓存）")
+        _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "reused", global_reason, prev_global_ts)
+    else:
+        fetched_any_global = bool(global_anchors)
+        for k in ("vix", "dxy", "usdcny", "us10y_yf"):
+            if k not in global_anchors and k in prev_global:
+                global_anchors[k] = {**copy.deepcopy(prev_global[k]), "cached_fallback": True}
+        if fetched_any_global:
+            sources.append("海外定价锚 (VIX/DXY/CNY)")
+            _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "fetched", global_reason, fetched_at)
+        elif global_anchors:
+            sources.append("海外定价锚 (VIX/DXY/CNY)")
+            _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "fallback", "实时拉取失败，回退历史缓存", prev_global_ts)
+        else:
+            _record_audit("global_anchors", "海外定价锚 (VIX/DXY/CNY)", "Tier 3", "missing", "未获取到海外锚数据", "")
+
+    # Cross-fill US10Y if bond API missed it
+    if bonds.get("us10y") is None and (global_anchors.get("us10y_yf") or {}).get("value") is not None:
+        bonds["us10y"] = global_anchors["us10y_yf"]["value"]
+        if bonds.get("cn10y") is not None:
+            bonds["cn_us_spread_bp"] = round((bonds["cn10y"] - bonds["us10y"]) * 100, 1)
+
+    # Reconcile Margin
+    if not need_margin:
+        margin = copy.deepcopy(prev_margin)
+        margin.pop("cached_fallback", None)
+        sources.append("东方财富两融（日频缓存）")
+        _record_audit("margin", "全市场两融余额", "Tier 2", "reused", margin_reason, prev_margin_ts)
+    elif margin:
+        sources.append("东方财富两融")
+        _record_audit("margin", "全市场两融余额", "Tier 2", "fetched", margin_reason, fetched_at)
+    elif prev_margin:
+        margin = {**copy.deepcopy(prev_margin), "cached_fallback": True}
+        _record_audit("margin", "全市场两融余额", "Tier 2", "fallback", "拉取失败，回退历史缓存", prev_margin_ts)
+    else:
+        _record_audit("margin", "全市场两融余额", "Tier 2", "missing", "未获取到两融数据", "")
+
+    # Reconcile PBOC OMO (manual override > fresh auto > cached)
+    if not need_omo and best_cached_omo:
+        pboc_omo = copy.deepcopy(best_cached_omo)
+        pboc_omo.pop("cached_fallback", None)
+        sources.append("央行 OMO 逆回购（当日复用）")
+        _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "reused", omo_reason, prev_omo_ts or fetched_at)
+    else:
+        if manual_omo and (not pboc_omo or str(manual_omo.get("date") or "") >= str(pboc_omo.get("date") or "")):
+            pboc_omo = copy.deepcopy(manual_omo)
+            sources.append("央行 OMO 逆回购（手动校准）")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "reused", "采用用户手动校准值", fetched_at)
+        elif pboc_omo:
+            sources.append("央行 OMO 逆回购")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "fetched", omo_reason, fetched_at)
+        elif prev_omo and prev_omo.get("net_injection_yi") is not None:
+            pboc_omo = {**copy.deepcopy(prev_omo), "cached_fallback": True}
+            sources.append("央行 OMO 逆回购")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "fallback", "当日暂未抓到，回退最近一期", prev_omo_ts)
+        else:
+            pboc_omo = {
+                "date": "",
+                "injection_yi": None,
+                "maturity_yi": None,
+                "net_injection_yi": None,
+                "rate_pct": None,
+                "headline": "当日央行公开市场逆回购净投放暂未抓到，可在卡片点击「校准央行 OMO」手动补录",
+                "source": "待采集/待校准",
+            }
+            gaps.append("央行公开市场逆回购（OMO）当日净投放未抓到，支持页面一键校准")
+            _record_audit("pboc_omo", "央行 OMO 逆回购", "Tier 2", "missing", "当日 OMO 尚未抓到", "")
+
+    # Reconcile Policy News (Tier 0 always fresh)
+    if policy_news:
+        sources.append("东方财富 7×24 政策快讯（实时）")
+        _record_audit("policy_news", "央行/政策实时快讯", "Tier 0", "fetched", "实时资讯每次推演必重拉", fetched_at)
+    elif prev_bm.get("policy_news"):
+        policy_news = copy.deepcopy(prev_bm["policy_news"])
+        _record_audit("policy_news", "央行/政策实时快讯", "Tier 0", "fallback", "实时快讯请求为空，暂显上次快讯", _section_fetched_at(prev_payload, "policy_news"))
+    else:
+        _record_audit("policy_news", "央行/政策实时快讯", "Tier 0", "missing", "未拉取到政策快讯", "")
 
     # --- C. Transparent Scoring: Thermometer 1 (Broad Macro & Liquidity) ---
     macro_components: list[dict[str, Any]] = []
@@ -753,11 +931,21 @@ def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path 
     if sent_degraded and sentiment_score is not None:
         sent_regime = f"{sent_regime}（覆盖度 {int(sent_coverage * 100)}% 不足，仅供参考）"
 
+    reused_count = sum(1 for item in section_meta.values() if item["status"] == "reused")
+    fetched_count = sum(1 for item in section_meta.values() if item["status"] == "fetched")
     result = {
         "version": THERMOMETER_VERSION,
         "fetched_at": fetched_at,
         "sources": list(dict.fromkeys(sources)),
         "status": "loaded" if (indices_rows or bonds) else "partial",
+        "section_meta": section_meta,
+        "refresh_audit": {
+            "refresh_mode": refresh_mode,
+            "market_phase": phase_info,
+            "reused_count": reused_count,
+            "fetched_count": fetched_count,
+            "items": section_meta,
+        },
         # Legacy top-level fields preserved for compatibility (now represent A-share sentiment)
         "temperature": sentiment_score,
         "regime": sent_regime,
@@ -800,7 +988,7 @@ def _fetch_macro_thermometer_uncached(*, home=None, db=None, project_root: Path 
 
     if db is not None and hasattr(db, "save_macro_snapshot") and (indices_rows or bonds):
         try:
-            db.save_macro_snapshot(datetime.now(SHANGHAI).date().isoformat(), result)
+            db.save_macro_snapshot(current_dt.date().isoformat(), result)
         except Exception:
             pass
 

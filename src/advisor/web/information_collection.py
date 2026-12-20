@@ -1,16 +1,41 @@
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from advisor.analysis.eastmoney_rotation import load_mapping, parse_industry_tables, score_observation
+from advisor.connectors.free_market_data import (
+    fetch_free_55_industry_rotation,
+    fetch_free_geopolitical_news,
+    fetch_free_industry_chain_bundle,
+    fetch_free_overseas_mapping,
+    is_valid_eastmoney_api_response,
+)
+from advisor.web.data_freshness import (
+    SHANGHAI,
+    batch_file_reusable,
+    batch_payload,
+    can_reuse_tier1_a_share,
+    can_reuse_tier3_overseas,
+    can_reuse_tier4_low_freq,
+    normalize_refresh_mode,
+    shanghai_now,
+)
 from advisor.web.db import ResearchDatabase
 from advisor.web.jobs import A_SHARE_INDEXES, DataJobManager
 
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
+EARNINGS_ANNOUNCEMENT_KEYWORDS = (
+    "年度报告", "年报", "半年度报告", "半年报", "中报", "季度报告", "季报",
+    "业绩快报", "业绩预告", "财务报告", "审计报告",
+)
 
 
 def snapshot_items_by_key(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -55,6 +80,60 @@ def snapshot_provenance_table(snapshot: dict[str, Any]) -> str:
         "| --- | --- | --- | --- | --- | --- | --- |",
         *rows,
     ])
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _safe_slug(text: str) -> str:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", str(text or "item")).strip("_")[:48]
+    digest = hashlib.sha1(str(text or "").encode("utf-8")).hexdigest()[:8]
+    return f"{cleaned or 'item'}_{digest}"
+
+
+def _extract_announcement_titles(section_payload: Any) -> set[str]:
+    titles: set[str] = set()
+    if not isinstance(section_payload, dict):
+        return titles
+    rows = []
+    cninfo = section_payload.get("cninfo")
+    if isinstance(cninfo, dict):
+        data = cninfo.get("data")
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict) and isinstance(data.get("announcements"), list):
+            rows = data["announcements"]
+    for row in rows:
+        if isinstance(row, dict):
+            title = str(row.get("title") or row.get("announcementTitle") or "").strip()
+            if title:
+                titles.add(title)
+    return titles
+
+
+def _section_has_loaded_data(payload: Any) -> bool:
+    if payload in (None, {}, []):
+        return False
+    if isinstance(payload, dict):
+        children = [
+            v for v in payload.values()
+            if isinstance(v, dict) and v.get("status") in {"loaded", "missing", "error", "invalid"}
+        ]
+        if children:
+            return any(v.get("status") == "loaded" for v in children)
+    return True
 
 
 @dataclass(frozen=True)
@@ -123,11 +202,88 @@ class AStockDataProvider:
         "risk_and_capital": ("risk_and_capital", "东方财富"),
     }
 
-    def __init__(self, connector: Any):
+    def __init__(
+        self,
+        connector: Any,
+        *,
+        cache_root: Path | None = None,
+        refresh_mode: str = "smart",
+        now: datetime | str | None = None,
+    ):
         self.connector = connector
+        self.cache_root = Path(cache_root) if cache_root else None
+        self.refresh_mode = normalize_refresh_mode(refresh_mode)
+        self.now = now
         self._bundle: dict[str, Any] | None = None
         self._error = ""
         self._started = False
+        self._reused_sections: dict[str, str] = {}
+
+    def _bundle_cache_path(self, code: str) -> Path | None:
+        if self.cache_root is None:
+            return None
+        safe_code = re.sub(r"[^\w.-]+", "_", code or "unknown").upper()
+        return self.cache_root / f"{safe_code}_bundle.json"
+
+    def _try_reuse_cached_bundle(self, code: str) -> dict[str, Any] | None:
+        path = self._bundle_cache_path(code)
+        if path is None or not path.exists() or self.refresh_mode == "force_all":
+            return None
+        cached = _read_json_safe(path)
+        fetched_at = cached.get("fetched_at")
+        if not cached or not fetched_at:
+            return None
+        current = shanghai_now(self.now)
+
+        # Tier 1 check for market & market_signals; Tier 4 check for financials/F10/reports/risk
+        t1_ok, t1_reason = can_reuse_tier1_a_share(fetched_at, current, refresh_mode=self.refresh_mode)
+        t4_ok, t4_reason = can_reuse_tier4_low_freq(fetched_at, current, refresh_mode=self.refresh_mode, max_age_hours=24.0)
+        if not (t1_ok and t4_ok):
+            return None
+        # Only reuse when core sections actually succeeded (never freeze failed sections)
+        for sec in ("market", "financial", "business"):
+            if not _section_has_loaded_data(cached.get(sec)):
+                return None
+
+        bundle = copy.deepcopy(cached)
+        # Tier 0: always refresh announcements if connector exposes _cninfo_announcements
+        if hasattr(self.connector, "_cninfo_announcements"):
+            try:
+                old_titles = _extract_announcement_titles(cached.get("announcements"))
+                digits = re.search(r"(\d{6})", code)
+                if digits:
+                    fresh_rows = self.connector._cninfo_announcements(digits.group(1))
+                    new_titles = {
+                        str(r.get("title") or r.get("announcementTitle") or "").strip()
+                        for r in (fresh_rows or [])
+                        if isinstance(r, dict)
+                    } - {""}
+                    added_titles = new_titles - old_titles
+                    has_new_earnings = any(
+                        any(kw in title for kw in EARNINGS_ANNOUNCEMENT_KEYWORDS)
+                        for title in added_titles
+                    )
+                    if has_new_earnings:
+                        # New periodic report / earnings release detected -> invalidate cached financials!
+                        return None
+                    bundle["announcements"] = {
+                        "cninfo": {
+                            "status": "loaded" if fresh_rows else "missing",
+                            "data": fresh_rows or [],
+                            "error": "",
+                            "fetched_at": current.isoformat(timespec="seconds"),
+                        }
+                    }
+                    self._reused_sections["announcements"] = "实时新拉巨潮最新公告（未见新财报，其余分片复用）"
+            except Exception:
+                # If announcement refresh fails, keep previous cached announcements and continue
+                self._reused_sections["announcements"] = "实时公告刷新失败，暂沿用缓存"
+
+        for sec in ("market", "market_signals"):
+            self._reused_sections[sec] = t1_reason
+        for sec in ("financial", "business", "research_and_expectations", "risk_and_capital"):
+            self._reused_sections[sec] = t4_reason
+        return bundle
 
     def start_run(self, *, subject: dict[str, Any], mode: str, focus: str) -> None:
         code = str(subject.get("stock_code") or "")
@@ -135,8 +291,16 @@ class AStockDataProvider:
         self._bundle = None
         self._error = ""
         self._started = True
+        self._reused_sections = {}
+        reused = self._try_reuse_cached_bundle(code)
+        if reused is not None:
+            self._bundle = reused
+            return
         try:
             self._bundle = self.connector.fetch_stock_bundle(code, name, mode)
+            cache_path = self._bundle_cache_path(code)
+            if cache_path is not None and isinstance(self._bundle, dict) and self._bundle.get("fetched_at"):
+                _write_json_atomic(cache_path, self._bundle)
         except Exception as exc:
             self._error = str(exc)
 
@@ -172,9 +336,11 @@ class AStockDataProvider:
         else:
             status = "loaded"
             error = ""
+        reuse_note = self._reused_sections.get(section)
+        display_source = f"{source}（{reuse_note}）" if reuse_note else source
         return {
             "status": status,
-            "original_source": source,
+            "original_source": display_source,
             "fetched_at": str((self._bundle or {}).get("fetched_at") or ""),
             "data_cutoff": str((self._bundle or {}).get("fetched_at") or ""),
             "primary_source_verified": "否" if section != "market" else "不适用",
@@ -185,49 +351,153 @@ class AStockDataProvider:
 
 
 class EastmoneyResearchProvider:
-    """Fresh, per-run Eastmoney collector for industry and premarket recipes."""
+    """Tier-aware multi-channel collector for industry and premarket/overview recipes.
 
-    def __init__(self, project_root: Any, connector: Any):
-        self.root = project_root
+    1. Reuses valid post-close / window-current caches on disk (never reuses failed/quota-exhausted caches).
+    2. ALWAYS refreshes Tier 0 real-time news per run.
+    3. Automatically falls back to zero-quota multi-channel APIs (Eastmoney public push2/reportapi/search +
+       Yahoo Finance) whenever paid Eastmoney Miaoxiang API is unconfigured, errors, or returns status=-1/quota exhausted.
+    """
+
+    def __init__(
+        self,
+        project_root: Any,
+        connector: Any = None,
+        *,
+        refresh_mode: str = "smart",
+        now: datetime | str | None = None,
+    ):
+        self.root = Path(project_root)
         self.connector = connector
-        self.jobs = DataJobManager(project_root, None, None)
+        self.refresh_mode = normalize_refresh_mode(refresh_mode)
+        self.now = now
+        self.jobs = DataJobManager(self.root, None, None)
+        self._free_chain_bundles: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _is_usable_payload(resp: Any) -> bool:
+        if not isinstance(resp, dict) or not resp:
+            return False
+        if resp.get("engine") == "free_market_data":
+            return bool(resp.get("has_data", True))
+        return is_valid_eastmoney_api_response(resp)
+
+    def _get_free_chain_bundle(self, chain: str) -> dict[str, Any]:
+        key = str(chain or "").strip()
+        if key not in self._free_chain_bundles:
+            self._free_chain_bundles[key] = fetch_free_industry_chain_bundle(key, now=self.now)
+        return self._free_chain_bundles[key]
+
+    @staticmethod
+    def _extract_free_chain_section(bundle: dict[str, Any], operation: str) -> tuple[dict[str, Any], bool, str]:
+        mapping = {
+            "industry_market": ("market", "东方财富免费板块与龙头实时汇总（零积分）"),
+            "industry_constituents": ("constituents", "东方财富实时市值/估值 + F10近3年财务趋势（零积分）"),
+            "industry_reports": ("reports", "东方财富近90天券商研报 + 正文精读（零积分）"),
+            "industry_news": ("news", "东方财富实时产业新闻 + Pass 2 缺口定向补搜（Tier 0 零积分）"),
+            "industry_overseas": ("overseas", "东方财富全球行情直连海外对标（零积分）"),
+        }
+        sec_key, label = mapping[operation]
+        section = dict(bundle.get(sec_key) or {})
+        if operation == "industry_market":
+            has_data = bool(section.get("primary_board") or section.get("leader_count"))
+        elif operation == "industry_constituents":
+            has_data = bool(section.get("companies"))
+        else:
+            has_data = bool(section.get("items"))
+        payload = {
+            "engine": "free_market_data",
+            "chain_name": bundle.get("chain_name"),
+            "date": bundle.get("date"),
+            "data_as_of": bundle.get("date"),
+            "fetched_at": bundle.get("fetched_at"),
+            "has_data": has_data,
+            "data": section,
+        }
+        return payload, has_data, label
 
     @staticmethod
     def _tables(response: dict[str, Any]) -> list[dict[str, Any]]:
         return (((response.get("data") or {}).get("searchDataResultDTO") or {}).get("dataTableDTOList") or [])
 
-    @staticmethod
-    def _result(payload: dict[str, Any], *, source: str, has_data: bool, verified: str = "不适用") -> dict[str, Any]:
-        now = datetime.now(SHANGHAI).isoformat(timespec="seconds")
+    def _result(
+        self,
+        payload: dict[str, Any],
+        *,
+        source: str,
+        has_data: bool,
+        verified: str = "不适用",
+        fetched_at: str = "",
+        error_message: str = "",
+    ) -> dict[str, Any]:
+        now_str = fetched_at or shanghai_now(self.now).isoformat(timespec="seconds")
         return {
             "status": "loaded" if has_data else "missing",
             "original_source": source,
-            "fetched_at": now,
-            "data_cutoff": str(payload.get("data_as_of") or payload.get("date") or now),
+            "fetched_at": now_str,
+            "data_cutoff": str(payload.get("data_as_of") or payload.get("date") or now_str),
             "primary_source_verified": verified,
             "payload": payload,
-            "error_message": "" if has_data else "本次接口返回可用记录为空",
+            "error_message": "" if has_data else (error_message or "本次接口返回可用记录为空"),
         }
 
+    def _load_or_fetch_batch(self, job_type: str, batch_index: int) -> tuple[dict[str, Any], bool]:
+        """Return (batch_payload, reused_flag)."""
+        current = shanghai_now(self.now)
+        path = self.jobs._batch_path(job_type, batch_index)
+        reusable, _reason = batch_file_reusable(path, job_type, current, refresh_mode=self.refresh_mode)
+        if reusable:
+            cached = batch_payload(path)
+            if self._is_usable_payload(cached.get("response")):
+                return cached, True
+        if self.connector is None:
+            return {"requested": [], "response": {}, "fetched_at": current.isoformat(timespec="seconds")}, False
+        fetched = self.jobs._fetch_batch(self.connector, job_type, batch_index)
+        if self._is_usable_payload(fetched.get("response")):
+            self.jobs._write_atomic(path, fetched)
+        return fetched, False
+
     def _premarket_indexes(self) -> dict[str, Any]:
-        batch = self.jobs._fetch_indexes_batch(self.connector)
+        current = shanghai_now(self.now)
+        batch, reused = self._load_or_fetch_batch("indexes", 0)
+        try:
+            self.jobs._aggregate_indexes(now=current, refresh_mode=self.refresh_mode)
+        except Exception:
+            pass
         indexes = ((batch.get("response") or {}).get("indexes") or [])
         names = {str(item.get("name")) for item in indexes}
         dates = [str(item.get("trade_date")) for item in indexes if item.get("trade_date")]
         return {
-            "date": datetime.now(SHANGHAI).date().isoformat(),
+            "date": current.date().isoformat(),
             "data_as_of": max(dates) if dates else None,
             "coverage": len(names) / len(A_SHARE_INDEXES),
             "indexes": indexes,
             "missing": [name for name in A_SHARE_INDEXES if name not in names],
             "requested": len(A_SHARE_INDEXES),
             "total_batches": 1,
+            "reused_batches": 1 if reused else 0,
+            "fetched_batches": 0 if reused else 1,
+            "refresh_mode": self.refresh_mode,
             "raw": batch,
         }
 
     def _premarket_industry(self) -> dict[str, Any]:
+        current = shanghai_now(self.now)
         mapping = load_mapping(self.root / "config" / "eastmoney_industry_mapping.yaml")
-        batches = [self.jobs._fetch_batch(self.connector, "industry", index) for index in range(11)]
+        batches: list[dict[str, Any]] = []
+        reused_count = 0
+        fetched_count = 0
+        for index in range(11):
+            batch, reused = self._load_or_fetch_batch("industry", index)
+            batches.append(batch)
+            if reused:
+                reused_count += 1
+            else:
+                fetched_count += 1
+        try:
+            self.jobs._aggregate_industry(now=current, refresh_mode=self.refresh_mode)
+        except Exception:
+            pass
         found = {}
         for batch in batches:
             for observation in parse_industry_tables(batch.get("response") or {}):
@@ -244,19 +514,45 @@ class EastmoneyResearchProvider:
         rows.sort(key=lambda item: item["total_score"], reverse=True)
         for rank, row in enumerate(rows, 1):
             row["rank"] = rank
+        if not rows:
+            free = fetch_free_55_industry_rotation(self.root, now=current)
+            if free.get("ranking"):
+                return {
+                    **free,
+                    "reused_batches": 0,
+                    "fetched_batches": 11,
+                    "refresh_mode": self.refresh_mode,
+                }
         return {
-            "date": datetime.now(SHANGHAI).date().isoformat(),
+            "date": current.date().isoformat(),
             "data_as_of": next((row.get("dates", [None])[0] for row in rows if row.get("dates")), None),
             "coverage": len(rows) / len(mapping) if mapping else 0,
             "ranking": rows,
             "missing": missing,
             "requested": len(mapping),
             "total_batches": 11,
+            "reused_batches": reused_count,
+            "fetched_batches": fetched_count,
+            "refresh_mode": self.refresh_mode,
             "raw_batches": batches,
         }
 
     def _premarket_overseas(self) -> dict[str, Any]:
-        batches = [self.jobs._fetch_batch(self.connector, "overseas", index) for index in range(6)]
+        current = shanghai_now(self.now)
+        batches: list[dict[str, Any]] = []
+        reused_count = 0
+        fetched_count = 0
+        for index in range(6):
+            batch, reused = self._load_or_fetch_batch("overseas", index)
+            batches.append(batch)
+            if reused:
+                reused_count += 1
+            else:
+                fetched_count += 1
+        try:
+            self.jobs._aggregate_overseas(now=current, refresh_mode=self.refresh_mode)
+        except Exception:
+            pass
         items = []
         requested = 0
         for batch in batches:
@@ -270,57 +566,235 @@ class EastmoneyResearchProvider:
                     "changes": table.get(name_map.get("涨跌幅", ""), []),
                     "closes": table.get(name_map.get("收盘价", ""), []),
                 })
+        if not items:
+            free = fetch_free_overseas_mapping(now=current)
+            if free.get("items"):
+                return {
+                    **free,
+                    "reused_batches": 0,
+                    "fetched_batches": 6,
+                    "refresh_mode": self.refresh_mode,
+                }
         return {
-            "date": datetime.now(SHANGHAI).date().isoformat(),
+            "date": current.date().isoformat(),
             "coverage": len(items) / requested if requested else 0,
             "requested": requested,
             "returned": len(items),
             "items": items,
             "total_batches": 6,
+            "reused_batches": reused_count,
+            "fetched_batches": fetched_count,
+            "refresh_mode": self.refresh_mode,
             "raw_batches": batches,
         }
+
+    def _industry_cached_fetch(
+        self,
+        *,
+        chain: str,
+        operation: str,
+        tier: str,
+        query: str,
+        use_news_api: bool,
+        source: str,
+        verified: str = "不适用",
+    ) -> dict[str, Any]:
+        current = shanghai_now(self.now)
+        cache_path = self.root / "data_cache" / "raw" / "industry_research" / _safe_slug(chain) / f"{operation}.json"
+        if tier != "tier0" and cache_path.exists() and self.refresh_mode != "force_all":
+            cached = _read_json_safe(cache_path)
+            cached_resp = cached.get("response")
+            if self._is_usable_payload(cached_resp) and cached.get("fetched_at"):
+                if tier == "tier1":
+                    ok, reason = can_reuse_tier1_a_share(cached["fetched_at"], current, refresh_mode=self.refresh_mode)
+                elif tier == "tier3":
+                    ok, reason = can_reuse_tier3_overseas(cached["fetched_at"], current, continuous=False, refresh_mode=self.refresh_mode)
+                else:
+                    ok, reason = can_reuse_tier4_low_freq(cached["fetched_at"], current, refresh_mode=self.refresh_mode, max_age_hours=24.0)
+                if ok:
+                    cached_source = str(cached.get("source") or source)
+                    return self._result(
+                        {
+                            "query": cached.get("query") or query,
+                            "response": cached_resp,
+                            "cached": True,
+                            "cache_reason": reason,
+                            "data_as_of": cached.get("data_as_of") or str(cached["fetched_at"])[:10],
+                        },
+                        source=f"{cached_source}（{reason}）",
+                        has_data=True,
+                        verified=verified,
+                        fetched_at=str(cached["fetched_at"]),
+                    )
+
+        now_iso = current.isoformat(timespec="seconds")
+        response: Any = None
+        fallback_reason = ""
+        if self.connector is not None:
+            try:
+                raw_resp = self.connector.search_news(query) if use_news_api else self.connector.finance_data(query)
+                if is_valid_eastmoney_api_response(raw_resp):
+                    response = raw_resp
+                else:
+                    msg = str((raw_resp or {}).get("message") or (raw_resp or {}).get("msg") or "状态异常/数据为空") if isinstance(raw_resp, dict) else "响应无效"
+                    fallback_reason = f"妙想接口不可用（{msg}）"
+            except Exception as exc:
+                fallback_reason = f"妙想接口异常（{exc}）"
+        else:
+            fallback_reason = "未配置东财妙想 Key"
+
+        final_source = source
+        has_data = bool(response)
+
+        # Auto-fallback to zero-quota multi-channel engine whenever Miaoxiang fails or is exhausted.
+        # For constituents, also enrich with structured leader valuation/financial snapshots even if Miaoxiang succeeded.
+        if not has_data:
+            try:
+                bundle = self._get_free_chain_bundle(chain)
+                free_payload, free_ok, free_label = self._extract_free_chain_section(bundle, operation)
+                if free_ok:
+                    response = free_payload
+                    has_data = True
+                    final_source = free_label
+            except Exception as exc:
+                fallback_reason = f"{fallback_reason}；零积分通道异常（{exc}）"
+        elif operation == "industry_constituents":
+            try:
+                bundle = self._get_free_chain_bundle(chain)
+                free_payload, free_ok, _ = self._extract_free_chain_section(bundle, operation)
+                if free_ok and isinstance(response, dict):
+                    response = {
+                        **response,
+                        "structured_leaders": free_payload.get("data") or {},
+                    }
+                    final_source = f"{source} + 东方财富实时市值/财务表（零积分补充）"
+            except Exception:
+                pass
+
+        if has_data:
+            _write_json_atomic(
+                cache_path,
+                {
+                    "query": query,
+                    "source": final_source,
+                    "data_as_of": current.date().isoformat(),
+                    "response": response,
+                    "fetched_at": now_iso,
+                },
+            )
+        return self._result(
+            {
+                "query": query,
+                "response": response or {},
+                "cached": False,
+                "fallback_reason": fallback_reason if not (self.connector and response and response.get("engine") != "free_market_data") else "",
+                "data_as_of": current.date().isoformat(),
+            },
+            source=f"{final_source}（实时）" if tier == "tier0" else final_source,
+            has_data=has_data,
+            verified=verified,
+            fetched_at=now_iso,
+            error_message=fallback_reason or "多通道接口均未返回有效数据",
+        )
 
     def fetch(self, requirement: DataRequirement, *, subject: dict[str, Any], mode: str, focus: str) -> dict[str, Any]:
         operation = requirement.operation
         chain = str(subject.get("chain_name") or focus or "目标行业")
         if operation == "industry_market":
-            query = f"查询{chain}行业最新涨跌幅、成交额、主力净流入、近20日表现和估值"
-            payload = {"query": query, "response": self.connector.finance_data(query)}
-            return self._result(payload, source="东方财富行业行情", has_data=bool(payload["response"]))
+            return self._industry_cached_fetch(
+                chain=chain,
+                operation=operation,
+                tier="tier1",
+                query=f"查询{chain}行业最新涨跌幅、成交额、主力净流入、近20日表现和估值",
+                use_news_api=False,
+                source="东方财富行业行情",
+            )
         if operation == "industry_constituents":
-            query = f"查询{chain}产业链A股核心公司、总市值、营收增速、净利润增速和市盈率"
-            payload = {"query": query, "response": self.connector.finance_data(query)}
-            return self._result(payload, source="东方财富公司与财务数据", has_data=bool(payload["response"]), verified="否")
+            return self._industry_cached_fetch(
+                chain=chain,
+                operation=operation,
+                tier="tier4",
+                query=f"查询{chain}产业链A股核心公司、总市值、营收增速、净利润增速和市盈率",
+                use_news_api=False,
+                source="东方财富公司与财务数据",
+                verified="否",
+            )
         if operation == "industry_reports":
-            query = f"检索最近90天{chain}行业研报、公司研报和机构观点"
-            payload = {"query": query, "response": self.connector.search_news(query)}
-            return self._result(payload, source="东方财富研报与资讯", has_data=bool(payload["response"]), verified="否")
+            return self._industry_cached_fetch(
+                chain=chain,
+                operation=operation,
+                tier="tier4",
+                query=f"检索最近90天{chain}行业研报、公司研报和机构观点",
+                use_news_api=True,
+                source="东方财富研报与资讯",
+                verified="否",
+            )
         if operation == "industry_news":
-            query = f"检索最近30天{chain}产业政策、订单、价格、技术迭代和供需相关新闻"
-            payload = {"query": query, "response": self.connector.search_news(query)}
-            return self._result(payload, source="东方财富新闻", has_data=bool(payload["response"]), verified="否")
+            # Tier 0: always fresh news
+            return self._industry_cached_fetch(
+                chain=chain,
+                operation=operation,
+                tier="tier0",
+                query=f"检索最近30天{chain}产业政策、订单、价格、技术迭代和供需相关新闻",
+                use_news_api=True,
+                source="东方财富新闻",
+                verified="否",
+            )
         if operation == "industry_overseas":
-            query = f"查询与{chain}相关的美股、港股和全球行业指数最新收盘价、涨跌幅及关键经营数据"
-            payload = {"query": query, "response": self.connector.finance_data(query)}
-            return self._result(payload, source="东方财富全球行情", has_data=bool(payload["response"]))
+            return self._industry_cached_fetch(
+                chain=chain,
+                operation=operation,
+                tier="tier3",
+                query=f"查询与{chain}相关的美股、港股和全球行业指数最新收盘价、涨跌幅及关键经营数据",
+                use_news_api=False,
+                source="东方财富全球行情",
+            )
         if operation == "premarket_indexes":
             payload = self._premarket_indexes()
-            return self._result(payload, source="东方财富六大A股指数", has_data=bool(payload["indexes"]))
+            src = "东方财富六大A股指数（收盘/时段缓存）" if payload.get("reused_batches") else "东方财富六大A股指数"
+            return self._result(payload, source=src, has_data=bool(payload["indexes"]))
         if operation == "premarket_industry":
             payload = self._premarket_industry()
-            return self._result(payload, source="东方财富55行业分批查询", has_data=bool(payload["ranking"]))
+            reused = payload.get("reused_batches", 0)
+            fetched = payload.get("fetched_batches", 0)
+            src = f"东方财富55行业（复用 {reused} / 新拉 {fetched} 批）"
+            return self._result(payload, source=src, has_data=bool(payload["ranking"]))
         if operation == "premarket_overseas":
             payload = self._premarket_overseas()
-            return self._result(payload, source="东方财富全球行情分批查询", has_data=bool(payload["items"]))
+            reused = payload.get("reused_batches", 0)
+            fetched = payload.get("fetched_batches", 0)
+            src = f"东方财富全球行情（复用 {reused} / 新拉 {fetched} 批）"
+            return self._result(payload, source=src, has_data=bool(payload["items"]))
         if operation == "premarket_geopolitics":
-            batch = self.jobs._fetch_batch(self.connector, "geopolitics", 0)
+            current = shanghai_now(self.now)
+            batch, reused = self._load_or_fetch_batch("geopolitics", 0)
+            resp = batch.get("response") or {}
+            src = "东方财富国际新闻（实时）" if not reused else "东方财富国际新闻（防抖复用）"
+            if not self._is_usable_payload(resp):
+                free_geo = fetch_free_geopolitical_news(now=current)
+                resp = free_geo
+                src = "东方财富免费财经/国际要闻检索（实时零积分）"
+                reused = False
+            else:
+                try:
+                    self.jobs._aggregate_geopolitics(now=current, refresh_mode=self.refresh_mode)
+                except Exception:
+                    pass
             payload = {
-                "date": datetime.now(SHANGHAI).date().isoformat(),
+                "date": current.date().isoformat(),
                 "query": batch.get("query"),
-                "response": batch.get("response") or {},
+                "response": resp,
                 "total_batches": 1,
+                "reused_batches": 1 if reused else 0,
+                "fetched_batches": 0 if reused else 1,
+                "refresh_mode": self.refresh_mode,
             }
-            return self._result(payload, source="东方财富国际新闻", has_data=bool(payload["response"]), verified="否")
+            return self._result(
+                payload,
+                source=src,
+                has_data=bool(resp and (resp.get("items") or is_valid_eastmoney_api_response(resp))),
+                verified="否",
+            )
         raise ValueError(f"不支持的东方财富采集操作：{operation}")
 
 

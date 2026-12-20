@@ -36,7 +36,13 @@ from advisor.web.multi_source import MultiSourceResearchProvider
 from advisor.connectors.research_mcp import connection_status
 from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.llm.agy_cli import is_keyless_profile
-from advisor.web.decision_overview import build_decision_overview, extract_briefing_file, synthesize_decision_overview
+from advisor.web.data_freshness import normalize_refresh_mode
+from advisor.web.decision_overview import (
+    build_decision_overview,
+    extract_briefing_file,
+    refresh_overview_market_batches,
+    synthesize_decision_overview,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -137,16 +143,26 @@ class AdvisorWebApp:
             }
         return subject, profile_id, str(profile.get("model") or "")
 
-    def _collector_for(self, module: str) -> InformationCollectionService:
+    def _collector_for(self, module: str, *, refresh_mode: str = "smart") -> InformationCollectionService:
+        mode = normalize_refresh_mode(refresh_mode)
         providers: dict[str, Any] = {}
         if module == "stock":
-            providers["a_stock_data"] = MultiSourceResearchProvider(AStockDataProvider(self.stocks.stock_data_connector))
+            stock_cache = self.project_root / "data_cache" / "raw" / "stock_sections"
+            providers["a_stock_data"] = MultiSourceResearchProvider(
+                AStockDataProvider(
+                    self.stocks.stock_data_connector,
+                    cache_root=stock_cache,
+                    refresh_mode=mode,
+                )
+            )
         else:
             api_key = self.secrets.get_data_source("eastmoney")
-            if api_key:
-                providers["eastmoney_research"] = EastmoneyResearchProvider(
-                    self.project_root, EastmoneyConnector(api_key=api_key, timeout=30)
-                )
+            connector = EastmoneyConnector(api_key=api_key, timeout=30) if api_key else None
+            providers["eastmoney_research"] = EastmoneyResearchProvider(
+                self.project_root,
+                connector,
+                refresh_mode=mode,
+            )
         if module != "stock":
             providers["eastmoney_research"] = MultiSourceResearchProvider(providers.get("eastmoney_research"))
         return InformationCollectionService(self.db, providers=providers)
@@ -171,7 +187,12 @@ class AdvisorWebApp:
             context_items.append({"requirement_key": "research.documents", "data_type": "封存的个股补充资料",
                 "normalized_payload": documents})
         body["_context_items"] = context_items
-        orchestrator = ResearchRunOrchestrator(self.db, self._collector_for(module))
+        refresh_mode = normalize_refresh_mode(body.get("refresh_mode"), force=bool(body.get("force_refresh")))
+        try:
+            collector = self._collector_for(module, refresh_mode=refresh_mode)
+        except TypeError:
+            collector = self._collector_for(module)
+        orchestrator = ResearchRunOrchestrator(self.db, collector)
 
         def analyze(request: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
             if module == "stock":
@@ -241,49 +262,74 @@ class AdvisorWebApp:
             raise RuntimeError("研究运行完成，但未找到生成报告")
         return run, report
 
-    def start_full_pipeline_run(self, *, profile_id: str, focus: str = "", include_premarket: bool = True) -> dict[str, Any]:
+    def start_full_pipeline_run(
+        self,
+        *,
+        profile_id: str,
+        focus: str = "",
+        include_premarket: bool = False,
+        refresh_mode: str = "smart",
+    ) -> dict[str, Any]:
         profile = self.db.get_profile(profile_id)
         if not profile or not profile.get("enabled"):
             raise ValueError("所选推理模型不存在或未启用")
-        run = self.db.create_full_pipeline_run(profile_id=profile_id, include_premarket=include_premarket)
+        mode = normalize_refresh_mode(refresh_mode)
+        run = self.db.create_full_pipeline_run(profile_id=profile_id, include_premarket=True)
         run_id = run["id"]
 
         def worker() -> None:
             warnings: list[str] = []
-            step_total = 3 if include_premarket else 2
+            step_total = 3
+            mode_label = {
+                "smart": "智能分层（收盘复用 · 新闻必刷）",
+                "news_only": "仅刷实时新闻（极速推演）",
+                "force_all": "强制全量重刷",
+            }.get(mode, mode)
             try:
                 self.db.update_full_pipeline_run(
                     run_id,
                     step_index=1,
                     step_total=step_total,
-                    stage_label="步骤 1/3：正在刷新广义宏观、央行 OMO 净投放、A 股情绪与 ETF 资金流…" if include_premarket else "步骤 1/2：正在刷新双温度计与 ETF 资金流…",
+                    stage_label=f"步骤 1/3：[{mode_label}] 刷新双温度计、ETF 资金流与实时政策快讯…",
                 )
                 try:
-                    build_decision_overview(self.db, self.project_root, force_refresh=True)
+                    build_decision_overview(self.db, self.project_root, refresh_mode=mode)
                 except Exception as exc:
                     warnings.append(f"实时数据刷新部分异常：{exc}")
 
                 premarket_id = ""
-                if include_premarket:
-                    self.db.update_full_pipeline_run(
-                        run_id,
-                        step_index=2,
-                        step_total=step_total,
-                        stage_label="步骤 2/3：正在自动采集并生成最新「盘前推演」…",
-                        warnings_json=json.dumps(warnings, ensure_ascii=False),
-                    )
-                    try:
-                        _prun, preport = self.run_research_sync("premarket", {"profile_id": profile_id, "research_mode": "standard"})
-                        premarket_id = str(preport.get("id") or "")
-                    except Exception as exc:
-                        warnings.append(f"盘前推演生成未完成（已继续执行综合研判）：{exc}")
-
-                final_step = 3 if include_premarket else 2
+                batch_summary: dict[str, Any] = {}
                 self.db.update_full_pipeline_run(
                     run_id,
-                    step_index=final_step,
+                    step_index=2,
                     step_total=step_total,
-                    stage_label=f"步骤 {final_step}/{step_total}：正在聚合全部维度与投喂研报，生成统一综合研判…",
+                    stage_label=f"步骤 2/3：[{mode_label}] 校验 55 行业轮换、海外映射并重拉国际实时新闻…",
+                    warnings_json=json.dumps(warnings, ensure_ascii=False),
+                )
+                try:
+                    if include_premarket:
+                        _prun, preport = self.run_research_sync(
+                            "premarket",
+                            {"profile_id": profile_id, "research_mode": "standard", "refresh_mode": mode},
+                        )
+                        premarket_id = str(preport.get("id") or "")
+                    else:
+                        batch_summary = refresh_overview_market_batches(
+                            self.project_root,
+                            self.secrets,
+                            refresh_mode=mode,
+                        )
+                        if batch_summary.get("errors"):
+                            warnings.extend(batch_summary["errors"])
+                except Exception as exc:
+                    warnings.append(f"行业/海外/国际新闻更新部分未完成（已继续执行综合研判）：{exc}")
+
+                batch_note = f"（{batch_summary['summary']}）" if batch_summary.get("summary") else ""
+                self.db.update_full_pipeline_run(
+                    run_id,
+                    step_index=3,
+                    step_total=step_total,
+                    stage_label=f"步骤 3/3：聚合宏观、行业轮换、海外映射、实时新闻与外部研报，生成统一综合研判…{batch_note}",
                     premarket_report_id=premarket_id,
                     warnings_json=json.dumps(warnings, ensure_ascii=False),
                 )
@@ -294,13 +340,15 @@ class AdvisorWebApp:
                     project_root=self.project_root,
                     profile_id=profile_id,
                     user_focus=focus,
+                    refresh_mode=mode,
+                    batch_refresh_summary=batch_summary,
                 )
                 self.db.update_full_pipeline_run(
                     run_id,
                     status="completed",
                     step_index=step_total,
                     step_total=step_total,
-                    stage_label="全量推演已完成",
+                    stage_label=f"全量推演已完成{batch_note}",
                     premarket_report_id=premarket_id,
                     synthesis_id=str(synth.get("id") or ""),
                     warnings_json=json.dumps(warnings, ensure_ascii=False),
@@ -459,10 +507,28 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                 return self._json(self.app.bootstrap())
             if path == "/api/overview":
                 force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                return self._json(build_decision_overview(self.app.db, self.app.project_root, force_refresh=force))
+                refresh_mode = (query.get("refresh_mode") or [""])[0]
+                auto_rot = os.environ.get("ADVISOR_DATA_MODE", "").lower() != "mock"
+                return self._json(
+                    build_decision_overview(
+                        self.app.db,
+                        self.app.project_root,
+                        force_refresh=force,
+                        refresh_mode=refresh_mode or None,
+                        auto_refresh_rotation=auto_rot,
+                    )
+                )
             if path == "/api/macro/thermometer":
                 force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                return self._json(fetch_macro_thermometer(force=force, db=self.app.db, project_root=self.app.project_root))
+                refresh_mode = (query.get("refresh_mode") or [""])[0]
+                return self._json(
+                    fetch_macro_thermometer(
+                        force=force,
+                        refresh_mode=refresh_mode or None,
+                        db=self.app.db,
+                        project_root=self.app.project_root,
+                    )
+                )
             match = re.fullmatch(r"/api/overview/full-runs/([a-f0-9]+)", path)
             if match:
                 run = self.app.db.get_full_pipeline_run(match.group(1))
@@ -599,6 +665,7 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/overview/synthesize":
                 profile_id = str(body.get("profile_id") or "")
                 user_focus = str(body.get("focus") or "").strip()
+                refresh_mode = normalize_refresh_mode(body.get("refresh_mode"), force=bool(body.get("force_refresh")))
                 saved = synthesize_decision_overview(
                     db=self.app.db,
                     secrets=self.app.secrets,
@@ -606,13 +673,15 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                     project_root=self.app.project_root,
                     profile_id=profile_id,
                     user_focus=user_focus,
+                    refresh_mode=refresh_mode,
                 )
-                return self._json({"synthesis": saved, "syntheses": self.app.db.list_overview_syntheses(limit=8)}, 201)
+                return self._json({"synthesis": saved, "syntheses": self.app.db.list_overview_syntheses(limit=12)}, 201)
             if path == "/api/overview/full-run":
                 run = self.app.start_full_pipeline_run(
                     profile_id=str(body.get("profile_id") or ""),
                     focus=str(body.get("focus") or "").strip(),
-                    include_premarket=bool(body.get("include_premarket", True)),
+                    include_premarket=bool(body.get("include_premarket", False)),
+                    refresh_mode=normalize_refresh_mode(body.get("refresh_mode"), force=bool(body.get("force_refresh"))),
                 )
                 return self._json(run, 202)
             if path == "/api/overview/omo":
@@ -681,7 +750,14 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
                 self.app.secrets.set_data_source("eastmoney", key)
                 return self._json({"saved": True, "key_present": True})
             if path == "/api/jobs/start":
-                return self._json(self.app.jobs.start(str(body.get("job_type") or ""), bool(body.get("force"))), 202)
+                return self._json(
+                    self.app.jobs.start(
+                        str(body.get("job_type") or ""),
+                        bool(body.get("force")),
+                        refresh_mode=body.get("refresh_mode"),
+                    ),
+                    202,
+                )
             match = re.fullmatch(r"/api/jobs/([a-f0-9]+)/cancel", path)
             if match:
                 return self._json(self.app.jobs.cancel(match.group(1)))

@@ -30,3 +30,6 @@ skills/enterprise-fundamental-research-skill/outputs/source_logs/*.json
 .DS_Store
 .vscode/
 .idea/
+
+# Local-only handoff & private workspace notes (NEVER commit!)
+*.local.md

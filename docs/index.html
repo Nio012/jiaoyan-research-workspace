@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>椒盐研究 · A股研究工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237c1d1c'/%3E%3Cstop offset='58%25' stop-color='%2321100d'/%3E%3Cstop offset='100%25' stop-color='%235b3b1f'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='3' y='3' width='58' height='58' rx='12' fill='url(%23g)' stroke='%2390632b' stroke-width='3'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-weight='700' fill='%23f0cf85' font-family='Songti SC,STSong,Noto Serif SC,serif'%3E%E6%A4%92%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./styles.css?v=20261220g">
-  <link rel="stylesheet" href="./report-controls.css?v=20261220g">
+  <link rel="stylesheet" href="./styles.css?v=20261220h">
+  <link rel="stylesheet" href="./report-controls.css?v=20261220h">
 </head>
 <body>
   <div class="demo-ribbon">
@@ -28,7 +28,6 @@
         </div>
         <nav id="nav" class="topnav" aria-label="主导航">
           <button class="nav-item active" data-view="overview">决策总览</button>
-          <button class="nav-item" data-view="reports">盘前推演</button>
           <button class="nav-item" data-view="sessions" hidden>研究会话</button>
           <button class="nav-item" data-view="stocks">个股分析</button>
           <button class="nav-item" data-view="industry">行业研究</button>
@@ -40,10 +39,11 @@
         </nav>
       </div>
       <div class="top-actions">
-        <span class="pipeline-pill" id="topbar-pipeline-pill" title="数据管线当前状态">管线待命</span>
-        <span class="status-dot"><i></i>本地数据库</span>
+        <span class="pipeline-pill" id="topbar-pipeline-pill" title="55 行业与海外数据管线状态">静态演示</span>
+        <span class="status-dot"><i></i>脱敏快照</span>
+        <a class="button primary mini" href="https://github.com/Nio012/jiaoyan-research-workspace" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">GitHub 部署 ↗</a>
         <button class="button secondary mini" id="open-etf-window" title="在独立浏览器标签页打开 ETF 申赎面板（双开对照）">独立打开 ETF ↗</button>
-        <button class="button secondary mini" id="sync-reports">同步报告</button>
+        <button class="button secondary mini" id="sync-reports" title="扫描本地报告目录并同步归档">同步归档</button>
       </div>
     </header>
 
@@ -69,13 +69,23 @@
               </div>
               <div class="ov-style-line" id="ov-style-tilt">正在聚合宏观风偏体温计、同花顺 fuyao 指数与 ETF 国家队资金流…</div>
               <div class="ov-source-strip" id="ov-source-strip"></div>
+              <details class="ov-cache-audit" id="ov-cache-audit">
+                <summary id="ov-cache-summary">分层刷新审计：加载中…</summary>
+                <div class="ov-cache-grid" id="ov-cache-items"></div>
+              </details>
             </div>
             <div class="ov-hero-right">
-              <select id="ov-profile" title="选择综合研判推理模型"></select>
-              <input id="ov-focus" placeholder="本次全量推演侧重点（选填，如：央行净投放与科技风格）">
+              <div class="ov-hero-selects">
+                <select id="ov-profile" title="选择综合研判推理模型"></select>
+                <select id="ov-refresh-mode" class="ov-mode-select" title="数据刷新策略：默认收盘/日频复用、实时新闻必刷">
+                  <option value="smart" selected>智能分层（收盘复用 · 新闻必刷）</option>
+                  <option value="news_only">仅刷实时新闻（极速推演）</option>
+                  <option value="force_all">强制全量重刷（忽略缓存）</option>
+                </select>
+              </div>
+              <input id="ov-focus" placeholder="本次全量推演侧重点（选填，如：央行净投放、55行业轮动与科技风格）">
               <div class="ov-hero-btns">
-                <label class="check" style="margin-right:auto;font-size:11.5px;"><input type="checkbox" id="ov-include-premarket" checked> 联动执行盘前推演</label>
-                <button class="button secondary mini" id="ov-refresh">刷新实时数据</button>
+                <button class="button secondary mini" id="ov-refresh">按策略刷新数据</button>
                 <button class="button primary" id="ov-synthesize">⚡ 一键全量推演</button>
               </div>
               <div id="ov-run-status" class="job-status" hidden></div>
@@ -153,16 +163,83 @@
 
           <div class="panel ov-synth-card">
             <div class="panel-head">
-              <div><span class="eyebrow">UNIFIED CONCLUSION</span><h2>椒盐研究 · 统一综合研判结论</h2></div>
+              <div><span class="eyebrow">UNIFIED CONCLUSION &amp; ARCHIVE</span><h2>椒盐研究 · 统一综合研判结论（含历史盘前/日报归档）</h2></div>
               <div class="ov-synth-tools">
-                <select id="ov-synth-history" class="mini-select"><option value="">暂无历史研判</option></select>
+                <select id="ov-synth-history" class="mini-select" title="切换历史综合研判"><option value="">暂无历史研判</option></select>
+                <select id="ov-legacy-report-history" class="mini-select" title="查阅历史盘前/日报归档"><option value="">历史盘前/日报（0）</option></select>
                 <button class="button secondary mini" id="ov-copy-synth" hidden>复制结论</button>
+                <button class="button secondary mini" id="copy-report" hidden>复制归档</button>
+                <button class="button danger mini" id="delete-report" hidden>删除归档</button>
               </div>
             </div>
             <div class="markdown ov-synth-body" id="ov-synth-body">
               <div class="empty-state">
-                <b>点击右上角「✦ 一键综合研判」生成今日统一结论</b>
-                <span>系统将自动汇总宏观风偏体温计、国家队/行业 ETF 20 日资金流、最新盘前/行业/个股 v2.0 深度报告、硬催化剂日历与观点记忆，输出可执行的情景判断与证伪红线。</span>
+                <b>点击右上角「⚡ 一键全量推演」生成今日统一结论</b>
+                <span>已合并原盘前推演能力：系统将按交易时段智能复用已收盘数据、必刷最新政策与国际新闻，聚合双温度计、国家队/行业 ETF 资金流、55 行业轮换、海外映射、外部研报与观察池，一步输出可执行的情景判断与证伪红线。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="ov-two-col">
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">55-INDUSTRY ROTATION &amp; PIPELINE</span><h2>55 行业轮换强弱 × 全市场数据管线</h2></div>
+                <span class="muted" id="ov-rot-date" style="font-size:11px;">--</span>
+              </div>
+              <div class="ov-rot-grid">
+                <div>
+                  <div class="ov-subhead" style="margin-top:0;">强势领涨 Top 8</div>
+                  <div class="table-wrap"><table class="ov-table compact">
+                    <thead><tr><th>#</th><th>行业</th><th>得分</th><th>涨跌幅</th><th>定调</th></tr></thead>
+                    <tbody id="ov-rot-top-tbody"><tr><td colspan="5" class="muted">暂无 55 行业轮换数据，点击下方或「一键全量推演」采集</td></tr></tbody>
+                  </table></div>
+                </div>
+                <div>
+                  <div class="ov-subhead" style="margin-top:0;">偏弱承压 Bottom 5</div>
+                  <div class="table-wrap"><table class="ov-table compact">
+                    <thead><tr><th>#</th><th>行业</th><th>得分</th><th>涨跌幅</th><th>定调</th></tr></thead>
+                    <tbody id="ov-rot-bot-tbody"><tr><td colspan="5" class="muted">--</td></tr></tbody>
+                  </table></div>
+                </div>
+              </div>
+              <div class="pipeline-card ov-pipeline-compact">
+                <div class="pipeline-head">
+                  <span class="eyebrow">DATA PIPELINE · 分层断点补拉</span>
+                  <div class="job-btn-row" style="margin:0;">
+                    <button class="button secondary mini" id="run-premarket">智能补拉 19 批</button>
+                    <button class="button secondary mini" id="run-indexes">指数 1 批</button>
+                    <button class="button secondary mini" id="run-industry">行业 11 批</button>
+                    <button class="button secondary mini" id="run-overseas">海外 6 批</button>
+                    <button class="button danger mini" id="stop-job" hidden>停止</button>
+                  </div>
+                </div>
+                <div class="pipeline-grid">
+                  <div>
+                    <div class="pipeline-row"><span>行业批次</span><b id="industry-progress">0 / 11</b></div>
+                    <div class="progress"><i id="industry-bar"></i></div>
+                  </div>
+                  <div>
+                    <div class="pipeline-row"><span>海外批次</span><b id="overseas-progress">0 / 6</b></div>
+                    <div class="progress"><i id="overseas-bar"></i></div>
+                  </div>
+                </div>
+                <small id="pipeline-note">等待同步</small>
+                <div id="job-status" class="job-status" style="margin-top:4px;">后台任务待命</div>
+              </div>
+            </div>
+
+            <div class="panel ov-card">
+              <div class="panel-head">
+                <div><span class="eyebrow">OVERSEAS MAPPING &amp; GEOPOLITICS</span><h2>海外隔夜映射 × 国际政治实时要闻</h2></div>
+                <span class="muted" id="ov-ovs-date" style="font-size:11px;">--</span>
+              </div>
+              <div class="table-wrap" style="max-height:220px;overflow-y:auto;"><table class="ov-table compact">
+                <thead><tr><th>海外标的 / 资产</th><th>日期</th><th>最新收盘</th><th>涨跌幅</th></tr></thead>
+                <tbody id="ov-ovs-tbody"><tr><td colspan="4" class="muted">暂无海外映射缓存</td></tr></tbody>
+              </table></div>
+              <div class="ov-subhead">国际政治 / 地缘与贸易实时要闻（Tier 0 每次必刷）</div>
+              <div class="ov-news-list" id="ov-geo-news-list" style="max-height:190px;">
+                <div class="empty-state"><span>暂无国际政治新闻缓存，点击「一键全量推演」或「智能补拉 19 批」实时拉取</span></div>
               </div>
             </div>
           </div>
@@ -237,72 +314,6 @@
               <tbody id="ov-wl-tbody"><tr><td colspan="7">正在加载观察池…</td></tr></tbody>
             </table></div>
           </div>
-        </div>
-      </section>
-
-      <section class="view" id="view-reports">
-        <div class="report-layout">
-          <aside class="report-browser panel">
-            <div class="panel-head">
-              <div><span class="eyebrow">ARCHIVE</span><h2>历史报告</h2></div>
-              <span class="count" id="report-count">0</span>
-            </div>
-            <div class="pipeline-card">
-              <div class="pipeline-head">
-                <span class="eyebrow">DATA PIPELINE</span>
-                <span class="pipeline-tag">本地分批采集</span>
-              </div>
-              <div class="pipeline-grid">
-                <div>
-                  <div class="pipeline-row"><span>行业批次</span><b id="industry-progress">0 / 11</b></div>
-                  <div class="progress"><i id="industry-bar"></i></div>
-                </div>
-                <div>
-                  <div class="pipeline-row"><span>海外批次</span><b id="overseas-progress">0 / 6</b></div>
-                  <div class="progress"><i id="overseas-bar"></i></div>
-                </div>
-              </div>
-              <small id="pipeline-note">等待同步</small>
-            </div>
-            <div class="filters">
-              <input id="report-search" placeholder="搜索标题、来源或日期…">
-              <select id="report-frequency">
-                <option value="">全部频率</option>
-                <option value="daily">日报</option>
-                <option value="weekly">周报</option>
-              </select>
-            </div>
-            <div class="report-generator">
-              <label><span>盘前推演模型</span><select id="report-profile"></select></label>
-              <button class="button primary" id="generate-report">重新采集并生成盘前推演</button>
-            </div>
-            <div class="job-controls">
-              <div class="job-btn-row">
-                <button class="button secondary mini" id="run-premarket">仅更新盘前数据</button>
-                <button class="button secondary mini" id="run-indexes">运行指数 1 批</button>
-                <button class="button secondary mini" id="run-industry">运行行业 11 批</button>
-                <button class="button secondary mini" id="run-overseas">运行海外 6 批</button>
-                <button class="button danger mini" id="stop-job" hidden>停止</button>
-              </div>
-              <div id="job-status" class="job-status">后台任务待命</div>
-            </div>
-            <div class="report-list" id="report-list"></div>
-          </aside>
-          <article class="report-content panel">
-            <div class="report-meta" id="report-meta">
-              <div class="report-meta-info" id="report-meta-info"><span>请选择一份报告</span></div>
-              <div class="report-meta-actions">
-                <button class="button secondary mini" id="copy-report" hidden>复制 Markdown</button>
-                <button class="button danger mini" id="delete-report" hidden>删除报告</button>
-              </div>
-            </div>
-            <div class="markdown" id="report-markdown">
-              <div class="empty-state">
-                <b>报告会在这里展开</b>
-                <span>每日研究不会消失，它会逐渐成为可回看的判断轨迹。</span>
-              </div>
-            </div>
-          </article>
         </div>
       </section>
 
@@ -385,7 +396,8 @@
                 <button class="button secondary wide" id="upload-stock-document">上传到本地一级来源缓存</button>
                 <small id="stock-upload-status">上传后会保存到本地 cninfo 缓存，并在后续个股分析中作为一级来源材料读取。</small>
               </div>
-              <button class="button primary wide" id="generate-stock-report">重新采集并生成个股研究</button>
+              <label>数据刷新策略<select id="stock-refresh-mode"><option value="smart" selected>智能分层（收盘/财报复用 · 公告必刷）</option><option value="force_all">强制全量重刷（忽略本地缓存）</option></select></label>
+              <button class="button primary wide" id="generate-stock-report">采集并生成个股研究</button>
               <div id="stock-run-status" class="job-status" hidden></div>
               <small>生成前由本地 Python 调用 a-stock-data，抓取腾讯行情、新浪三张财务报表、通达信财务/F10、东财公司资料与巨潮公告；港股代码自动挂载港美股核验规范；各来源失败会单独标成数据缺口。</small>
             </div>
@@ -419,7 +431,8 @@
               <input type="hidden" id="chain-depth" value="unified">
               <label>分析模型<select id="industry-profile"></select></label>
               <label>关注点<textarea id="chain-focus" rows="4" placeholder="例如：TAM/SAM/SOM 空间、上下游利润剪刀差、海外AI资本开支、A/H映射与反证条件"></textarea></label>
-              <button class="button primary wide" id="generate-industry-report">重新采集并生成产业链研究</button>
+              <label>数据刷新策略<select id="industry-refresh-mode"><option value="smart" selected>智能分层（收盘/研报复用 · 新闻必刷）</option><option value="force_all">强制全量重刷（忽略本地缓存）</option></select></label>
+              <button class="button primary wide" id="generate-industry-report">采集并生成产业链研究</button>
               <div id="industry-run-status" class="job-status" hidden></div>
               <small>生成时会带入行业轮换、海外映射和观点记忆；缺失数据会在分析前提中降级说明。</small>
             </div>
@@ -612,7 +625,7 @@
     </main>
   </div>
   <div id="toast" class="toast"></div>
-  <script src="./demo-adapter.js?v=20261220g"></script>
-  <script src="./app.js?v=20261220g"></script>
+  <script src="./demo-adapter.js?v=20261220h"></script>
+  <script src="./app.js?v=20261220h"></script>
 </body>
 </html>

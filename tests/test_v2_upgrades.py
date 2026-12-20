@@ -151,8 +151,13 @@ def test_decision_overview_frontend_assets():
     html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     assert 'data-view="overview"' in html
-    assert 'data-view="reports">盘前推演</button>' in html
+    assert 'data-view="reports">盘前推演</button>' not in html
     assert 'id="view-overview"' in html
+    assert 'id="ov-refresh-mode"' in html
+    assert 'id="ov-rot-top-tbody"' in html
+    assert 'id="ov-ovs-tbody"' in html
+    assert 'id="ov-geo-news-list"' in html
+    assert 'id="ov-legacy-report-history"' in html
     assert 'id="ov-synthesize"' in html
     assert 'id="ov-omo-form"' in html
     assert 'id="ov-brief-form"' in html

@@ -132,16 +132,17 @@ def test_frontend_wires_data_source_and_background_job_controls():
     assert "premarket" in script
 
 
-def test_frontend_premarket_buttons_have_distinct_meanings():
+def test_frontend_premarket_merged_into_overview_with_distinct_controls():
     project_root = Path(__file__).resolve().parents[1]
     html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
 
-    assert "重新采集并生成盘前推演" in html
-    assert "仅更新盘前数据" in html
-    assert "一键盘前更新" not in html
+    assert 'data-view="reports"' not in html
+    assert "智能补拉 19 批" in html
+    assert "一键全量推演" in html
     assert 'id="run-premarket"' in html
-    assert 'button.textContent = "重新采集并生成盘前推演";' in script
+    assert 'id="ov-refresh-mode"' in html
+    assert "refresh_mode" in script
 
 
 def test_frontend_uses_jiaoyan_research_brand():
@@ -188,10 +189,11 @@ def test_frontend_wires_report_generation_and_deletion():
     html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
 
-    assert 'id="report-profile"' in html
-    assert 'id="generate-report"' in html
+    assert 'id="ov-profile"' in html
+    assert 'id="ov-synthesize"' in html
+    assert 'id="ov-legacy-report-history"' in html
     assert 'id="delete-report"' in html
-    assert "/api/reports/generate" in script
+    assert "/api/overview/full-run" in script
     assert "method:'DELETE'" in script
     assert "Asia/Shanghai" in script
     assert "formatReportTime" in script
@@ -209,4 +211,6 @@ def test_web_wires_fresh_research_runs_and_visible_collection_progress():
     assert "/api/research-runs" in script
     assert "pollResearchRun" in script
     assert "progress_completed" in script
-    assert html.count("重新采集并生成") >= 3
+    assert 'id="generate-stock-report"' in html
+    assert 'id="generate-industry-report"' in html
+    assert 'id="ov-synthesize"' in html

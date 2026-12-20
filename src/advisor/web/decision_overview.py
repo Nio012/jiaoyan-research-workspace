@@ -18,14 +18,28 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from advisor.connectors.eastmoney_connector import EastmoneyConnector
+from advisor.connectors.free_market_data import (
+    fetch_free_55_industry_rotation,
+    fetch_free_geopolitical_news,
+    fetch_free_overseas_mapping,
+)
 from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.connectors.research_mcp import discover
 from advisor.llm import LLMClient
 from advisor.llm.agy_cli import is_keyless_profile
+from advisor.web.data_freshness import (
+    SHANGHAI,
+    a_share_market_phase,
+    can_reuse_tier1_a_share,
+    can_reuse_tier2_daily_release,
+    can_reuse_tier3_overseas,
+    normalize_refresh_mode,
+    shanghai_now,
+)
 from advisor.web.db import ResearchDatabase
+from advisor.web.information_collection import EastmoneyResearchProvider, RecipeRegistry
 from advisor.web.stock_deep_dive import _extract_doc_text, _extract_docx_text
-
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 SECTOR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("半导体/芯片", ("588200", "512480", "512760")),
@@ -39,8 +53,7 @@ SECTOR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _ETF_CACHE_LOCK = threading.Lock()
 _ETF_FETCH_LOCK = threading.Lock()
-_ETF_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-_ETF_TTL_SECONDS = 180.0
+_ETF_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_at": "", "data": None}
 _ETF_FORCE_COOLDOWN_SECONDS = 15.0
 
 
@@ -59,27 +72,51 @@ def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: floa
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_etf_snapshot(etf_url: str, *, force: bool = False) -> dict[str, Any]:
+def fetch_etf_snapshot(
+    etf_url: str,
+    *,
+    force: bool = False,
+    refresh_mode: str | None = None,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    mode = normalize_refresh_mode(refresh_mode, force=force)
+    current = shanghai_now(now)
     now_mono = time.monotonic()
-    with _ETF_CACHE_LOCK:
+
+    def _try_cached() -> dict[str, Any] | None:
         cached = _ETF_CACHE["data"]
         age = now_mono - _ETF_CACHE["ts"]
-        if cached is not None:
-            if not force and age < _ETF_TTL_SECONDS:
-                return copy.deepcopy(cached)
-            if force and age < _ETF_FORCE_COOLDOWN_SECONDS:
-                return copy.deepcopy(cached)
+        if cached is None or not cached.get("online"):
+            return None
+        if mode == "force_all":
+            if age < _ETF_FORCE_COOLDOWN_SECONDS:
+                out = copy.deepcopy(cached)
+                out["refresh_status"] = "reused"
+                out["refresh_reason"] = "15 秒防连点冷却复用"
+                return out
+            return None
+        sig_date = str(((cached.get("latest_signal") or {}).get("date")) or "")
+        ok, reason = can_reuse_tier2_daily_release(
+            sig_date, _ETF_CACHE.get("fetched_at"), current, kind="etf", refresh_mode=mode
+        )
+        if ok:
+            out = copy.deepcopy(cached)
+            out["refresh_status"] = "reused"
+            out["refresh_reason"] = reason
+            return out
+        return None
+
+    with _ETF_CACHE_LOCK:
+        hit = _try_cached()
+        if hit is not None:
+            return hit
 
     with _ETF_FETCH_LOCK:
         now_mono = time.monotonic()
         with _ETF_CACHE_LOCK:
-            cached = _ETF_CACHE["data"]
-            age = now_mono - _ETF_CACHE["ts"]
-            if cached is not None:
-                if not force and age < _ETF_TTL_SECONDS:
-                    return copy.deepcopy(cached)
-                if force and age < _ETF_FORCE_COOLDOWN_SECONDS:
-                    return copy.deepcopy(cached)
+            hit = _try_cached()
+            if hit is not None:
+                return hit
 
         base = etf_url.rstrip("/")
         result: dict[str, Any] = {
@@ -89,6 +126,9 @@ def fetch_etf_snapshot(etf_url: str, *, force: bool = False) -> dict[str, Any]:
             "thresholds": {},
             "sector_flows": [],
             "error": "",
+            "refresh_status": "offline",
+            "refresh_reason": "ETF 服务离线",
+            "fetched_at": current.isoformat(timespec="seconds"),
         }
         try:
             sig = _http_json(f"{base}/api/signals", timeout=3.0)
@@ -130,10 +170,234 @@ def fetch_etf_snapshot(etf_url: str, *, force: bool = False) -> dict[str, Any]:
 
         sectors.sort(key=lambda item: float(item.get("flow_20d_yi") or -1e9), reverse=True)
         result["sector_flows"] = sectors
+        result["refresh_status"] = "fetched"
+        result["refresh_reason"] = "实时拉取 ETF 看板快照"
         with _ETF_CACHE_LOCK:
             _ETF_CACHE["ts"] = time.monotonic()
+            _ETF_CACHE["fetched_at"] = result["fetched_at"]
             _ETF_CACHE["data"] = copy.deepcopy(result)
         return result
+
+
+def _latest_processed_json(project_root: Path, pattern: str) -> dict[str, Any]:
+    proc = Path(project_root) / "data_cache" / "processed"
+    if not proc.exists():
+        return {}
+    candidates = sorted(proc.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in candidates:
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+        except (OSError, json.JSONDecodeError):
+            continue
+    return {}
+
+
+def _extract_geopolitical_headlines(geo_payload: dict[str, Any], limit: int = 8) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(geo_payload, dict):
+        return out
+    raw = geo_payload.get("raw_response") or geo_payload.get("response") or geo_payload
+    candidates: list[Any] = []
+    if isinstance(raw, dict):
+        for key in ("events", "items", "articles", "news"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                candidates.extend(val)
+        data = raw.get("data")
+        if isinstance(data, dict):
+            for key in ("newsList", "items", "articles", "list", "llmSearchResponse"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    candidates.extend(val)
+                elif isinstance(val, dict):
+                    for sub in ("data", "items", "newsList", "articles"):
+                        sv = val.get(sub)
+                        if isinstance(sv, list):
+                            candidates.extend(sv)
+        elif isinstance(data, list):
+            candidates.extend(data)
+    seen: set[str] = set()
+    for row in candidates:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or row.get("headline") or row.get("summary") or "").strip()
+        if not title or title[:35] in seen:
+            continue
+        seen.add(title[:35])
+        out.append({
+            "title": title[:140],
+            "time": str(row.get("published_at") or row.get("publishTime") or row.get("date") or geo_payload.get("date") or "")[:16],
+            "source": str(row.get("source") or row.get("mediaName") or "国际政治/宏观要闻"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def load_overview_market_rotation(project_root: Path) -> dict[str, Any]:
+    """Load latest 55-industry rotation, overseas mapping & geopolitical news for unified overview."""
+    ind = _latest_processed_json(project_root, "eastmoney_industry_rotation_*.json")
+    ovs = _latest_processed_json(project_root, "eastmoney_overseas_*.json")
+    geo = _latest_processed_json(project_root, "geopolitical_events_*.json")
+
+    ranking = ind.get("ranking") or []
+    top_ind = [
+        {
+            "rank": r.get("rank"),
+            "industry": r.get("industry"),
+            "total_score": r.get("total_score"),
+            "conclusion": r.get("conclusion") or "",
+            "latest_change_pct": (r.get("changes") or [None])[0] if isinstance(r.get("changes"), list) else r.get("latest_change_pct"),
+            "net_inflow": (r.get("net_inflows") or [None])[0] if isinstance(r.get("net_inflows"), list) else r.get("net_inflow"),
+        }
+        for r in ranking[:8]
+    ]
+    bottom_ind = [
+        {
+            "rank": r.get("rank"),
+            "industry": r.get("industry"),
+            "total_score": r.get("total_score"),
+            "conclusion": r.get("conclusion") or "",
+            "latest_change_pct": (r.get("changes") or [None])[0] if isinstance(r.get("changes"), list) else r.get("latest_change_pct"),
+        }
+        for r in (ranking[-5:] if len(ranking) > 8 else [])
+    ]
+
+    overseas_items = []
+    for item in (ovs.get("items") or [])[:12]:
+        changes = item.get("changes") or []
+        closes = item.get("closes") or []
+        dates = item.get("dates") or []
+        overseas_items.append({
+            "entity": item.get("entity"),
+            "date": dates[0] if dates else ovs.get("date"),
+            "close": closes[0] if closes else None,
+            "change": changes[0] if changes else None,
+        })
+
+    return {
+        "industry": {
+            "date": ind.get("date") or "",
+            "data_as_of": ind.get("data_as_of") or "",
+            "generated_at": ind.get("generated_at") or "",
+            "coverage": ind.get("coverage") or 0,
+            "total_count": len(ranking),
+            "top": top_ind,
+            "bottom": bottom_ind,
+        },
+        "overseas": {
+            "date": ovs.get("date") or "",
+            "data_as_of": ovs.get("data_as_of") or (overseas_items[0].get("date") if overseas_items else "") or "",
+            "generated_at": ovs.get("generated_at") or "",
+            "coverage": ovs.get("coverage") or 0,
+            "returned": ovs.get("returned") or len(overseas_items),
+            "items": overseas_items,
+        },
+        "geopolitics": {
+            "date": geo.get("date") or "",
+            "generated_at": geo.get("generated_at") or "",
+            "headlines": _extract_geopolitical_headlines(geo, limit=8),
+        },
+    }
+
+
+def _write_processed_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def refresh_overview_market_batches(
+    project_root: Path,
+    secrets,
+    *,
+    refresh_mode: str = "smart",
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Tier-aware zero-quota refresh of 55-industry rotation, overseas mapping & live geopolitical news.
+
+    - Tier 1 (55-industry rotation): reused post-close / within intraday TTL; otherwise fetched via zero-quota Eastmoney boards.
+    - Tier 3 (overseas mapping): reused within current US close window; otherwise fetched via Yahoo Finance.
+    - Tier 0 (geopolitics news): ALWAYS refreshed fresh via zero-quota Eastmoney news search (60s debounce).
+    """
+    mode = normalize_refresh_mode(refresh_mode)
+    current = shanghai_now(now)
+    today_str = current.date().isoformat()
+    proc = Path(project_root) / "data_cache" / "processed"
+    proc.mkdir(parents=True, exist_ok=True)
+
+    reused = 0
+    fetched = 0
+    errors: list[str] = []
+    details: dict[str, Any] = {}
+
+    # 1. Tier 1: 55-industry rotation
+    existing_ind = _latest_processed_json(project_root, "eastmoney_industry_rotation_*.json")
+    ind_ts = existing_ind.get("generated_at") or existing_ind.get("date")
+    ind_ok, ind_reason = can_reuse_tier1_a_share(ind_ts, current, refresh_mode=mode)
+    if ind_ok and existing_ind.get("ranking"):
+        reused += 11
+        details["industry"] = {"status": "reused", "reason": ind_reason, "date": existing_ind.get("data_as_of") or existing_ind.get("date")}
+    else:
+        try:
+            ind_payload = fetch_free_55_industry_rotation(project_root, now=current)
+            if ind_payload.get("ranking"):
+                _write_processed_atomic(proc / f"eastmoney_industry_rotation_{today_str}.json", ind_payload)
+                fetched += 11
+                details["industry"] = {"status": "fetched", "date": ind_payload.get("data_as_of"), "count": len(ind_payload["ranking"])}
+            else:
+                errors.append("55 行业轮换未拉取到有效板块数据")
+                details["industry"] = {"status": "missing"}
+        except Exception as exc:
+            errors.append(f"55 行业轮换更新异常：{exc}")
+            details["industry"] = {"status": "error", "error": str(exc)}
+
+    # 2. Tier 3: Overseas mapping
+    existing_ovs = _latest_processed_json(project_root, "eastmoney_overseas_*.json")
+    ovs_ts = existing_ovs.get("generated_at") or existing_ovs.get("date")
+    ovs_ok, ovs_reason = can_reuse_tier3_overseas(ovs_ts, current, continuous=False, refresh_mode=mode)
+    if ovs_ok and existing_ovs.get("items"):
+        reused += 6
+        details["overseas"] = {"status": "reused", "reason": ovs_reason, "date": existing_ovs.get("data_as_of") or existing_ovs.get("date")}
+    else:
+        try:
+            ovs_payload = fetch_free_overseas_mapping(now=current)
+            if ovs_payload.get("items"):
+                _write_processed_atomic(proc / f"eastmoney_overseas_{today_str}.json", ovs_payload)
+                fetched += 6
+                details["overseas"] = {"status": "fetched", "date": ovs_payload.get("data_as_of"), "count": len(ovs_payload["items"])}
+            else:
+                errors.append("海外映射未拉取到有效数据")
+                details["overseas"] = {"status": "missing"}
+        except Exception as exc:
+            errors.append(f"海外映射更新异常：{exc}")
+            details["overseas"] = {"status": "error", "error": str(exc)}
+
+    # 3. Tier 0: Geopolitical & macro live news (always refreshed fresh)
+    try:
+        geo_payload = fetch_free_geopolitical_news(now=current)
+        if geo_payload.get("items"):
+            _write_processed_atomic(proc / f"geopolitical_events_{today_str}.json", geo_payload)
+            fetched += 1
+            details["geopolitics"] = {"status": "fetched", "count": len(geo_payload["items"])}
+        else:
+            details["geopolitics"] = {"status": "missing"}
+    except Exception as exc:
+        errors.append(f"国际政治实时要闻更新异常：{exc}")
+        details["geopolitics"] = {"status": "error", "error": str(exc)}
+
+    return {
+        "enabled": True,
+        "refresh_mode": mode,
+        "reused_batches": reused,
+        "fetched_batches": fetched,
+        "errors": errors,
+        "details": details,
+        "summary": f"零积分全市场数据同步完成：复用 {reused} 批 · 实时新拉 {fetched} 批" + (f" · 异常 {len(errors)} 项" if errors else ""),
+    }
 
 
 def compute_portfolio_health(watchlist: list[dict[str, Any]], stock_reports: list[dict[str, Any]]) -> dict[str, Any]:
@@ -288,21 +552,45 @@ def build_decision_overview(
     *,
     etf_url: str | None = None,
     force_refresh: bool = False,
+    refresh_mode: str | None = None,
+    auto_refresh_rotation: bool = False,
 ) -> dict[str, Any]:
+    mode = normalize_refresh_mode(refresh_mode, force=force_refresh)
     resolved_etf_url = (etf_url or os.environ.get("ETF_DASHBOARD_URL") or "http://127.0.0.1:8766").rstrip("/")
-    macro = fetch_macro_thermometer(force=force_refresh, db=db, project_root=project_root)
-    etf = fetch_etf_snapshot(resolved_etf_url, force=force_refresh)
+    macro = fetch_macro_thermometer(refresh_mode=mode, db=db, project_root=project_root)
+    etf = fetch_etf_snapshot(resolved_etf_url, refresh_mode=mode)
+
+    rotation_refresh_info: dict[str, Any] = {}
+    if auto_refresh_rotation:
+        current = shanghai_now()
+        existing_ind = _latest_processed_json(project_root, "eastmoney_industry_rotation_*.json")
+        existing_ovs = _latest_processed_json(project_root, "eastmoney_overseas_*.json")
+        ind_ok, _ = can_reuse_tier1_a_share(
+            existing_ind.get("generated_at") or existing_ind.get("date"), current, refresh_mode=mode
+        )
+        ovs_ok, _ = can_reuse_tier3_overseas(
+            existing_ovs.get("generated_at") or existing_ovs.get("date"), current, continuous=False, refresh_mode=mode
+        )
+        need_rotation = mode == "force_all" or not (ind_ok and existing_ind.get("ranking")) or not (ovs_ok and existing_ovs.get("items"))
+        if need_rotation:
+            try:
+                rotation_refresh_info = refresh_overview_market_batches(project_root, None, refresh_mode=mode, now=current)
+            except Exception:
+                rotation_refresh_info = {}
+
+    market_rotation = load_overview_market_rotation(project_root)
 
     stock_reports = db.list_stock_deep_dive_reports()
     industry_reports = db.list_industry_chain_reports()
-    daily_reports = db.list_reports()[:5]
+    daily_reports = db.list_reports()[:12]
     ideas = db.list_ideas("active")[:10]
     catalysts = db.list_catalysts(include_done=True)
     watchlist = db.list_watchlist()
     briefings = db.list_briefings(only_enabled=False)
     portfolio = compute_portfolio_health(watchlist, stock_reports)
-    syntheses = db.list_overview_syntheses(limit=8)
+    syntheses = db.list_overview_syntheses(limit=12)
     mcp_configs = discover()
+    pipeline = db.pipeline_status(project_root) if hasattr(db, "pipeline_status") else {}
 
     # Cross-map industry reports against ETF 20d sector flows
     sector_matrix: list[dict[str, Any]] = []
@@ -328,12 +616,33 @@ def build_decision_overview(
             "twr_pct": twr,
         })
 
+    macro_audit = macro.get("refresh_audit") or {}
+    audit_items = dict(macro_audit.get("items") or {})
+    audit_items["etf_panel"] = {
+        "label": "国家队与行业 ETF 申赎",
+        "tier": "Tier 2",
+        "status": etf.get("refresh_status") or ("fetched" if etf.get("online") else "missing"),
+        "reason": etf.get("refresh_reason") or ("在线" if etf.get("online") else "离线"),
+        "fetched_at": etf.get("fetched_at") or "",
+    }
+    reused_total = sum(1 for item in audit_items.values() if item.get("status") == "reused")
+    fetched_total = sum(1 for item in audit_items.values() if item.get("status") == "fetched")
+
     stance = _headline_stance(macro, etf.get("latest_signal"))
     return {
         "generated_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
         "headline": stance,
         "macro": macro,
         "etf": etf,
+        "market_rotation": market_rotation,
+        "pipeline": pipeline,
+        "refresh_summary": {
+            "refresh_mode": mode,
+            "market_phase": macro_audit.get("market_phase") or a_share_market_phase(),
+            "reused_count": reused_total,
+            "fetched_count": fetched_total,
+            "items": audit_items,
+        },
         "sector_matrix": sector_matrix,
         "portfolio": portfolio,
         "catalysts": catalysts,
@@ -362,6 +671,8 @@ def synthesize_decision_overview(
     profile_id: str,
     user_focus: str = "",
     etf_url: str | None = None,
+    refresh_mode: str = "smart",
+    batch_refresh_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     profile = db.get_profile(profile_id)
     if not profile or not profile.get("enabled"):
@@ -370,7 +681,8 @@ def synthesize_decision_overview(
     if not api_key and not is_keyless_profile(profile) and not getattr(client, "supports_mock_fallback", False):
         raise ValueError("该模型尚未保存 API Key")
 
-    overview = build_decision_overview(db, project_root, etf_url=etf_url, force_refresh=False)
+    mode = normalize_refresh_mode(refresh_mode)
+    overview = build_decision_overview(db, project_root, etf_url=etf_url, refresh_mode=mode)
 
     # Pull brief excerpts of latest reports so synthesis is grounded in real research
     daily_excerpts = []
@@ -380,7 +692,7 @@ def synthesize_decision_overview(
             daily_excerpts.append({
                 "title": full.get("title"),
                 "date": full.get("report_date"),
-                "excerpt": str(full.get("markdown_content") or "")[:2200],
+                "excerpt": str(full.get("markdown_content") or "")[:1800],
             })
     stock_excerpts = []
     for rep in (overview["latest_reports"]["stocks"] or [])[:5]:
@@ -415,41 +727,47 @@ def synthesize_decision_overview(
 
     compact_context = {
         "generated_at": overview["generated_at"],
+        "refresh_summary": overview["refresh_summary"],
+        "market_batch_refresh": batch_refresh_summary or {},
         "headline": overview["headline"],
         "broad_macro_thermometer": overview["macro"].get("broad_macro"),
         "market_sentiment_thermometer": overview["macro"].get("market_sentiment"),
         "core_indices": overview["macro"].get("indices"),
         "etf_national_team_signal": overview["etf"].get("latest_signal"),
         "sector_etf_20d_flows": overview["sector_matrix"],
+        "industry_55_rotation": overview["market_rotation"].get("industry"),
+        "overseas_mapping": overview["market_rotation"].get("overseas"),
+        "geopolitical_live_news": overview["market_rotation"].get("geopolitics"),
         "portfolio_health": overview["portfolio"],
         "upcoming_catalysts": [c for c in overview["catalysts"] if c.get("status") == "pending"][:12],
         "user_uploaded_briefings": active_briefings,
         "active_ideas": overview["active_ideas"][:8],
-        "latest_premarket_reports": daily_excerpts,
+        "historical_daily_reports": daily_excerpts,
         "latest_stock_reports": stock_excerpts,
         "latest_industry_reports": industry_excerpts,
     }
 
     system_prompt = (
-        "你是「椒盐研究」统一投研决策总控官。你的任务是把广义宏观与政策温度计（央行公开市场逆回购净投放/净回笼、"
-        "中美国债收益率、VIX 恐慌指数、汇率与央行/证监会重磅新闻）、A 股市场情绪温度计（成交额、涨跌停封板率、连板高度、两融）、"
-        "国家队与行业 ETF 资金流、最新盘前推演、行业/个股 v2.0 深度报告、用户投喂的外部研报资料、核心观察池与硬催化剂日历，"
+        "你是「椒盐研究」统一投研决策总控官（已合并原盘前推演与宏观总览）。你的任务是把广义宏观与政策温度计"
+        "（央行公开市场逆回购净投放/净回笼、中美国债收益率、VIX 恐慌指数、汇率与央行/证监会/国际政治实时快讯）、"
+        "A 股市场情绪温度计（成交额、涨跌停封板率、连板高度、两融）、国家队与行业 ETF 资金流、55 行业轮换强弱、"
+        "海外隔夜市场映射、行业/个股 v2.0 深度报告、用户投喂的外部研报资料、核心观察池与硬催化剂日历，"
         "整合成一份高度凝练、结论先行的一页式《椒盐研究统一综合研判》。\n"
         "硬性纪律：\n"
         "1. 严格使用简体中文与全角中文标点，阿拉伯数字，日期 YYYY-MM-DD；\n"
-        "2. 严格区分【已核实实时数据 / 央行与政策公告 / 用户投喂研报 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
+        "2. 严格区分【已核实实时数据 / 央行与政策公告 / 实时新闻 / 用户投喂研报 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
         "3. 不输出无理由的直接下单/满仓喊单指令，而是给出情景判断、仓位风险预算区间、风格倾向与明确触发/证伪条件；\n"
         "4. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点（指出与市场硬数据一致或冲突之处）；\n"
         "5. 必须输出 5 个清晰章节：\n"
-        "   - ## 1. 一句话总控定调与仓位风险预算（广义宏观/央行净投放 × 市场情绪 × 国家队资金）\n"
-        "   - ## 2. 行业景气 × ETF 资金共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
+        "   - ## 1. 一句话总控定调、盘面映射与仓位风险预算（广义宏观/央行净投放 × 海外映射 × A股情绪 × 国家队资金）\n"
+        "   - ## 2. 55 行业轮换 × 行业 ETF 资金共振判断（主攻 / 左侧观察 / 拥挤警示）\n"
         "   - ## 3. 核心观察池逐只行动策略与硬证伪红线（Markdown 表格）\n"
-        "   - ## 4. 外部投喂研报与最新盘前推演交叉核验（含硬催化剂应对）\n"
+        "   - ## 4. 实时政策/国际要闻、外部投喂研报与硬催化剂交叉核验\n"
         "   - ## 5. 反共识警示与观点冲突检验"
     )
     user_prompt = (
         f"用户本次特别关注点：{user_focus or '无，按常规全维度综合研判输出'}\n\n"
-        f"以下是系统刚刚采集并聚合的全维度实时快照（JSON）：\n"
+        f"以下是系统按分层刷新策略采集并聚合的全维度快照（JSON）：\n"
         f"{json.dumps(compact_context, ensure_ascii=False)}"
     )
 
@@ -458,8 +776,8 @@ def synthesize_decision_overview(
         api_key,
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         module_name="decision_overview_synthesis",
-        prompt_version="overview-2.0.0",
-        input_summary=f"unified_overview {user_focus[:120]}",
+        prompt_version="overview-2.1.0",
+        input_summary=f"unified_overview({mode}) {user_focus[:100]}",
         response_format="markdown",
     )
 
@@ -469,6 +787,13 @@ def synthesize_decision_overview(
         "model_name": str(profile.get("model") or profile.get("name") or ""),
         "user_focus": user_focus,
         "summary_markdown": answer,
-        "context_json": {"usage": usage, "headline": overview["headline"], "macro_temp": overview["macro"].get("temperature")},
+        "context_json": {
+            "usage": usage,
+            "headline": overview["headline"],
+            "macro_temp": overview["macro"].get("temperature"),
+            "refresh_mode": mode,
+            "refresh_summary": overview["refresh_summary"],
+            "batch_refresh": batch_refresh_summary or {},
+        },
     })
     return saved
