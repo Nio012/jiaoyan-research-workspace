@@ -33,11 +33,37 @@ def test_v2_fundamental_skill_bundle_contains_upgraded_framework_and_hk_connecto
         assert keyword in hk_bundle.content
 
 
-def test_server_fixes_and_lightweight_pipeline_route():
-    source = (ROOT / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
-    assert 'if path == "/api/pipeline":' in source
-    assert source.count('if path == "/api/research-sessions":') == 2  # once in do_GET, once in do_POST
-    assert 'profile["key_present"] = False if is_keyless_profile(profile) else self.app.secrets.has(profile["id"])' in source
+def test_server_fixes_and_lightweight_pipeline_route(tmp_path):
+    from advisor.web.db import ResearchDatabase
+    from advisor.web.routes import dispatch_route, list_registered_routes
+    from advisor.web.secrets import MemorySecretStore
+    from advisor.web.server import AdvisorWebApp
+
+    routes = list_registered_routes()
+    assert "/api/pipeline" in routes["GET"]["exact"]
+    assert "/api/research-sessions" in routes["GET"]["exact"]
+    assert "/api/research-sessions" in routes["POST"]["exact"]
+
+    app = AdvisorWebApp(tmp_path, db=ResearchDatabase(tmp_path / "advisor.sqlite3"), secrets=MemorySecretStore())
+    status, payload = dispatch_route("GET", "/api/pipeline", app=app)
+    assert status == 200
+    assert "pipeline" in payload and "datasources" in payload and "research_runs" in payload
+
+    status, profile = dispatch_route(
+        "POST",
+        "/api/profiles",
+        app=app,
+        body={
+            "id": "local-codex-check",
+            "name": "Local Codex",
+            "provider_type": "codex_cli",
+            "api_style": "codex_cli",
+            "base_url": "",
+            "model": "",
+        },
+    )
+    assert status == 201
+    assert profile["key_present"] is False
 
 
 def test_frontend_etf_style_and_bug_fixes():
@@ -67,13 +93,14 @@ def test_frontend_etf_style_and_bug_fixes():
 
 
 def test_etf_workspace_integration_assets():
-    server_src = (ROOT / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
+    from advisor.web.routes import list_registered_routes
+
     html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "src" / "advisor" / "web" / "static" / "styles.css").read_text(encoding="utf-8")
     js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     launcher = ROOT / "scripts" / "launch_workspace.sh"
 
-    assert 'if path == "/api/etf/status":' in server_src
+    assert "/api/etf/status" in list_registered_routes()["GET"]["exact"]
     assert 'data-view="etf"' in html
     assert 'id="view-etf"' in html
     assert 'id="etf-frame"' in html

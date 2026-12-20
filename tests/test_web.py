@@ -175,13 +175,13 @@ def test_web_app_requires_real_model_credentials(tmp_path):
 
 
 def test_server_wires_report_generate_and_delete_routes():
-    project_root = Path(__file__).resolve().parents[1]
-    source = (project_root / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
+    from advisor.web.routes import list_registered_routes
 
-    assert 'path == "/api/reports/generate"' in source
-    assert 're.fullmatch(r"/api/reports/(\\d+)", path)' in source
-    assert 'self.app.start_and_wait_research_run("premarket", body)' in source
-    assert "self.app.reports.delete" in source
+    routes = list_registered_routes()
+    assert "/api/reports/generate" in routes["POST"]["exact"]
+    assert r"/api/reports/(\d+)" in routes["GET"]["patterns"]
+    assert r"/api/reports/(\d+)" in routes["DELETE"]["patterns"]
+    assert hasattr(AdvisorWebApp, "start_and_wait_research_run")
 
 
 def test_frontend_wires_report_generation_and_deletion():
@@ -200,14 +200,17 @@ def test_frontend_wires_report_generation_and_deletion():
 
 
 def test_web_wires_fresh_research_runs_and_visible_collection_progress():
+    from advisor.web.routes import list_registered_routes
+
     project_root = Path(__file__).resolve().parents[1]
     html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
     script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    server = (project_root / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
+    routes = list_registered_routes()
 
-    assert 'path == "/api/research-runs"' in server
-    assert 're.fullmatch(r"/api/research-runs/([a-f0-9]+)", path)' in server
-    assert "start_research_run" in server
+    assert "/api/research-runs" in routes["GET"]["exact"]
+    assert "/api/research-runs" in routes["POST"]["exact"]
+    assert r"/api/research-runs/([a-f0-9]+)" in routes["GET"]["patterns"]
+    assert hasattr(AdvisorWebApp, "start_research_run")
     assert "/api/research-runs" in script
     assert "pollResearchRun" in script
     assert "progress_completed" in script

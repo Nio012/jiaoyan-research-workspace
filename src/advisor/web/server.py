@@ -5,11 +5,8 @@ import hmac
 import json
 import mimetypes
 import os
-import re
 import secrets as stdlib_secrets
 import threading
-import time
-import urllib.request
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,18 +26,16 @@ from advisor.web.llm import ChatService, LLMError
 from advisor.web.jobs import DataJobManager
 from advisor.web.report_generation import ReportGenerationService
 from advisor.web.research_runs import ResearchRunOrchestrator
+from advisor.web.routes import ApiError, LARGE_BODY_POST_PATHS, dispatch_route
 from advisor.web.secrets import KeychainSecretStore, default_secret_store
 from advisor.web.stock_deep_dive import StockDeepDiveService, normalize_stock_code
 from advisor.web.research_sessions import ResearchSessionService, question_coverage
 from advisor.web.research_evidence import freeze_documents
 from advisor.web.multi_source import MultiSourceResearchProvider
-from advisor.connectors.research_mcp import connection_status
-from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.llm.agy_cli import is_keyless_profile
 from advisor.web.data_freshness import normalize_refresh_mode
 from advisor.web.decision_overview import (
     build_decision_overview,
-    extract_briefing_file,
     refresh_overview_market_batches,
     synthesize_decision_overview,
 )
@@ -567,112 +562,18 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._check_security(require_csrf=False):
             return
-        parsed = urlparse(self.path); path, query = parsed.path, parse_qs(parsed.query)
+        parsed = urlparse(self.path)
+        path, query = parsed.path, parse_qs(parsed.query)
         try:
-            if path == "/api/health":
-                return self._json({"ok": True, "service": "a-share-research-advisor"})
-            if path == "/api/etf/status":
-                etf_url = os.environ.get("ETF_DASHBOARD_URL", "http://127.0.0.1:8766").rstrip("/")
-                online = False
-                detail = ""
-                try:
-                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    with opener.open(f"{etf_url}/api/health", timeout=0.8) as resp:
-                        online = resp.status == 200
-                except Exception as exc:
-                    detail = str(exc)
-                return self._json({"online": online, "url": etf_url, "embed_url": f"{etf_url}/?embed=1", "detail": detail})
-            if path == "/api/bootstrap":
-                return self._json(self.app.bootstrap())
-            if path == "/api/overview":
-                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                refresh_mode = (query.get("refresh_mode") or [""])[0]
-                auto_rot = os.environ.get("ADVISOR_DATA_MODE", "").lower() != "mock"
-                return self._json(
-                    build_decision_overview(
-                        self.app.db,
-                        self.app.project_root,
-                        force_refresh=force,
-                        refresh_mode=refresh_mode or None,
-                        auto_refresh_rotation=auto_rot,
-                    )
-                )
-            if path == "/api/macro/thermometer":
-                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                refresh_mode = (query.get("refresh_mode") or [""])[0]
-                return self._json(
-                    fetch_macro_thermometer(
-                        force=force,
-                        refresh_mode=refresh_mode or None,
-                        db=self.app.db,
-                        project_root=self.app.project_root,
-                    )
-                )
-            match = re.fullmatch(r"/api/overview/full-runs/([a-f0-9]+)", path)
-            if match:
-                run = self.app.db.get_full_pipeline_run(match.group(1))
-                return self._json(run) if run else self._error("推演任务不存在", 404)
-            if path == "/api/briefings":
-                return self._json(self.app.db.list_briefings())
-            if path == "/api/catalysts":
-                return self._json(self.app.db.list_catalysts())
-            if path == "/api/watchlist":
-                return self._json(self.app.db.list_watchlist())
-            if path == "/api/pipeline":
-                return self._json({
-                    "pipeline": self.app.db.pipeline_status(self.app.project_root),
-                    "datasources": {"eastmoney": {"key_present": self.app.secrets.has_data_source("eastmoney")}},
-                    "research_runs": self.app.db.list_research_runs(),
-                })
-            if path == "/api/reports":
-                return self._json(self.app.db.list_reports((query.get("q") or [""])[0], (query.get("frequency") or [""])[0]))
-            if path == "/api/research-runs":
-                return self._json(self.app.db.list_research_runs())
-            match = re.fullmatch(r"/api/research-runs/([a-f0-9]+)", path)
-            if match:
-                run = self.app.db.get_research_run(match.group(1))
-                return self._json(run) if run else self._error("研究运行不存在", 404)
-            match = re.fullmatch(r"/api/reports/(\d+)", path)
-            if match:
-                report = self.app.db.get_report(int(match.group(1)))
-                return self._json(report) if report else self._error("报告不存在", 404)
-            if path == "/api/research-sessions":
-                return self._json(self.app.sessions.list())
-            match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)", path)
-            if match:
-                session = self.app.sessions.get(match.group(1))
-                session["messages"] = self.app.db.list_messages(session["conversation_id"], limit=1000)
-                return self._json(session)
-            if path == "/api/conversations":
-                return self._json(self.app.db.list_conversations())
-            match = re.fullmatch(r"/api/conversations/([a-f0-9]+)/messages", path)
-            if match:
-                return self._json(self.app.db.list_messages(match.group(1)))
-            if path == "/api/ideas":
-                return self._json(self.app.db.list_ideas((query.get("status") or [""])[0]))
-            if path == "/api/profiles":
-                return self._json(self.app.profiles_safe())
-            if path == "/api/stocks/reports":
-                return self._json(self.app.db.list_stock_deep_dive_reports((query.get("q") or [""])[0]))
-            match = re.fullmatch(r"/api/stocks/reports/([a-f0-9]+)", path)
-            if match:
-                report = self.app.db.get_stock_deep_dive_report(match.group(1))
-                return self._json(report) if report else self._error("个股报告不存在", 404)
-            if path == "/api/industry/reports":
-                return self._json(self.app.db.list_industry_chain_reports((query.get("q") or [""])[0]))
-            match = re.fullmatch(r"/api/industry/reports/([a-f0-9]+)", path)
-            if match:
-                report = self.app.db.get_industry_chain_report(match.group(1))
-                return self._json(report) if report else self._error("产业链报告不存在", 404)
-            if path == "/api/attribution/trades":
-                return self._json(self.app.db.list_trade_records())
-            if path == "/api/attribution/reviews":
-                return self._json(self.app.db.list_trade_attributions())
-            if path == "/api/jobs":
-                return self._json(self.app.db.list_jobs())
+            result = dispatch_route("GET", path, app=self.app, query=query)
+            if result is not None:
+                status, payload = result
+                return self._json(payload, status)
             if path.startswith("/api/"):
                 return self._error("API 路径不存在", 404)
             return self._static(path)
+        except ApiError as exc:
+            self._error(exc.message, exc.status)
         except Exception as exc:
             self._error(str(exc), 500)
 
@@ -681,199 +582,15 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         try:
-            body = self._body(50_000_000 if path in {"/api/stocks/documents/upload", "/api/briefings"} else 2_000_000)
-            if path == "/api/research-sessions":
-                module = str(body.get("module") or "stock")
-                subject = str(body.get("subject") or "").strip()
-                if module == "stock": subject = normalize_stock_code(subject)
-                session = self.app.sessions.create(module, subject, str(body.get("title") or subject))
-                if body.get("questions"):
-                    session = self.app.sessions.set_questions(session["id"], list(dict.fromkeys([q["text"] for q in session["questions"]]+body["questions"])))
-                return self._json(session, 201)
-            match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)/chat", path)
-            if match:
-                session = self.app.sessions.get(match.group(1))
-                content = str(body.get("content") or "").strip()
-                if not content: raise ValueError("消息不能为空")
-                if body.get("include_as_question", True):
-                    self.app.sessions.add_question(session["id"], content)
-                result = self.app.chat.send(content, str(body.get("profile_id") or ""), session["conversation_id"])
-                result["session"] = self.app.sessions.get(session["id"])
-                return self._json(result, 201)
-            if path == "/api/research-runs":
-                module = str(body.get("module") or "")
-                request = body.get("request") if isinstance(body.get("request"), dict) else {
-                    key: value for key, value in body.items() if key != "module"
-                }
-                return self._json(self.app.start_research_run(module, request), 202)
-            if path == "/api/datasources/check":
-                return self._json(connection_status())
-            if path == "/api/stocks/documents/upload":
-                return self._json(self.app.stocks.save_cninfo_upload(body), 201)
-            if path == "/api/reports/generate":
-                code, payload = self.app.start_and_wait_research_run("premarket", body)
-                return self._json(payload, code)
-            if path == "/api/reports/sync":
-                return self._json({"result": self.app.db.sync_reports(self.app.project_root), "reports": self.app.db.list_reports()})
-            if path == "/api/stocks/reports/generate":
-                code, payload = self.app.start_and_wait_research_run("stock", body)
-                return self._json(payload, code)
-            if path == "/api/stocks/reports/import":
-                code = normalize_stock_code(str(body.get("stock_code") or ""))
-                name = str(body.get("stock_name") or code).strip()
-                markdown = str(body.get("report_markdown") or "").strip()
-                if not markdown:
-                    raise ValueError("导入的报告 Markdown 不能为空")
-                report_date = str(body.get("report_date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
-                saved = self.app.db.save_stock_deep_dive_report({
-                    "stock_code": code,
-                    "stock_name": name,
-                    "report_date": report_date,
-                    "report_markdown": markdown,
-                    "report_json": {
-                        "research_mode": "unified",
-                        "imported": True,
-                        "source_note": str(body.get("source_note") or "Antigravity 深度研究导入"),
-                        "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
-                    },
-                    "source_list": [{"type": "imported_markdown", "note": str(body.get("source_note") or "Antigravity 深度研究导入")}],
-                    "model_name": str(body.get("model_name") or "Antigravity v2.0"),
-                    "prompt_version": "enterprise_fundamental_research-1.0",
-                })
-                return self._json({"report": saved, "stock_reports": self.app.db.list_stock_deep_dive_reports()}, 201)
-            if path == "/api/overview/synthesize":
-                profile_id = str(body.get("profile_id") or "")
-                user_focus = str(body.get("focus") or "").strip()
-                refresh_mode = normalize_refresh_mode(body.get("refresh_mode"), force=bool(body.get("force_refresh")))
-                saved = synthesize_decision_overview(
-                    db=self.app.db,
-                    secrets=self.app.secrets,
-                    client=self.app.llm_client,
-                    project_root=self.app.project_root,
-                    profile_id=profile_id,
-                    user_focus=user_focus,
-                    refresh_mode=refresh_mode,
-                )
-                return self._json({"synthesis": saved, "syntheses": self.app.db.list_overview_syntheses(limit=12)}, 201)
-            if path == "/api/overview/full-run":
-                run = self.app.start_full_pipeline_run(
-                    profile_id=str(body.get("profile_id") or ""),
-                    focus=str(body.get("focus") or "").strip(),
-                    include_premarket=bool(body.get("include_premarket", False)),
-                    refresh_mode=normalize_refresh_mode(body.get("refresh_mode"), force=bool(body.get("force_refresh"))),
-                )
-                return self._json(run, 202)
-            if path == "/api/overview/omo":
-                raw_inj = body.get("injection_yi")
-                raw_mat = body.get("maturity_yi")
-                if raw_inj in (None, "") or raw_mat in (None, ""):
-                    raise ValueError("缺少必填参数：injection_yi（投放额）和 maturity_yi（到期额）均为必填数值")
-                try:
-                    inj = float(raw_inj)
-                    mat = float(raw_mat)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("injection_yi 和 maturity_yi 必须为有效数字") from exc
-                if inj < 0 or mat < 0 or inj > 50000 or mat > 50000:
-                    raise ValueError("投放额与到期额须在 0–50000 亿元合理区间内")
-                net = round(inj - mat, 2)
-                rate = body.get("rate_pct")
-                rate_val: float | None = None
-                if rate not in (None, ""):
-                    try:
-                        rate_val = float(rate)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError("rate_pct 必须为有效数字") from exc
-                    if not (0.5 <= rate_val <= 5.0):
-                        raise ValueError("逆回购利率 rate_pct 须在 0.5%–5.0% 合理区间内")
-                omo_payload = {
-                    "date": str(body.get("date") or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())[:10],
-                    "injection_yi": round(inj, 2),
-                    "maturity_yi": round(mat, 2),
-                    "net_injection_yi": net,
-                    "rate_pct": rate_val,
-                    "headline": str(body.get("headline") or f"央行逆回购投放 {inj:.0f} 亿、到期 {mat:.0f} 亿，净{'投放' if net >= 0 else '回笼'} {abs(net):.0f} 亿"),
-                    "source": str(body.get("source") or "手动/AI 校准"),
-                }
-                self.app.db.set_setting("pboc_omo_latest", json.dumps(omo_payload, ensure_ascii=False))
-                refreshed = fetch_macro_thermometer(force=True, bypass_cooldown=True, db=self.app.db, project_root=self.app.project_root)
-                return self._json({"omo": omo_payload, "macro": refreshed}, 201)
-            if path == "/api/briefings":
-                warnings: list[str] = []
-                payload = dict(body)
-                if payload.get("content_base64"):
-                    extracted, warnings = extract_briefing_file(
-                        str(payload.get("filename") or "briefing.txt"),
-                        str(payload.get("content_base64") or ""),
-                    )
-                    payload["content_text"] = extracted
-                    payload["original_filename"] = str(payload.get("filename") or "")
-                    if not str(payload.get("title") or "").strip():
-                        payload["title"] = Path(payload["original_filename"]).stem
-                item = self.app.db.save_briefing(payload)
-                return self._json({"item": item, "briefings": self.app.db.list_briefings(), "warnings": warnings}, 201)
-            if path == "/api/catalysts":
-                item = self.app.db.save_catalyst(body)
-                return self._json({"item": item, "catalysts": self.app.db.list_catalysts()}, 201)
-            if path == "/api/watchlist":
-                if body.get("stock_code"):
-                    body["stock_code"] = normalize_stock_code(str(body["stock_code"]))
-                item = self.app.db.save_watchlist_item(body)
-                return self._json({"item": item, "watchlist": self.app.db.list_watchlist()}, 201)
-            if path == "/api/industry/reports/generate":
-                code, payload = self.app.start_and_wait_research_run("industry", body)
-                return self._json(payload, code)
-            if path == "/api/attribution/trades":
-                trade = self.app.attribution.save_trade(body)
-                return self._json({"trade": trade, "trades": self.app.db.list_trade_records()}, 201)
-            if path == "/api/attribution/reviews/generate":
-                review = self.app.attribution.generate_review(body)
-                return self._json({"review": review, "attributions": self.app.db.list_trade_attributions()}, 201)
-            if path == "/api/profiles":
-                profile = self.app.db.save_profile(body)
-                profile["key_present"] = False if is_keyless_profile(profile) else self.app.secrets.has(profile["id"])
-                return self._json(profile, 201)
-            match = re.fullmatch(r"/api/profiles/([\w-]+)/key", path)
-            if match:
-                key = str(body.get("api_key") or "").strip()
-                if not key:
-                    return self._error("API Key 不能为空")
-                self.app.secrets.set(match.group(1), key)
-                return self._json({"saved": True, "key_present": True})
-            if path == "/api/datasources/eastmoney/key":
-                key = str(body.get("api_key") or "").strip()
-                if not key:
-                    return self._error("东方财富 API Key 不能为空")
-                self.app.secrets.set_data_source("eastmoney", key)
-                return self._json({"saved": True, "key_present": True})
-            if path == "/api/jobs/start":
-                return self._json(
-                    self.app.jobs.start(
-                        str(body.get("job_type") or ""),
-                        bool(body.get("force")),
-                        refresh_mode=body.get("refresh_mode"),
-                    ),
-                    202,
-                )
-            match = re.fullmatch(r"/api/jobs/([a-f0-9]+)/cancel", path)
-            if match:
-                return self._json(self.app.jobs.cancel(match.group(1)))
-            if path == "/api/conversations":
-                return self._json(self.app.db.create_conversation(str(body.get("title") or "新对话"), body.get("profile_id"), body.get("model")), 201)
-            if path == "/api/chat":
-                result = self.app.chat.send(str(body.get("content") or "").strip(), str(body.get("profile_id") or ""), body.get("conversation_id"))
-                if body.get("save_as_idea"):
-                    user_messages = self.app.db.list_messages(result["conversation_id"], limit=2)
-                    source = user_messages[0] if user_messages else None
-                    result["idea"] = self.app.db.save_idea({
-                        "title": str(body.get("idea_title") or body.get("content") or "对话观点")[:60],
-                        "content": str(body.get("content") or ""), "tags": body.get("idea_tags") or ["对话观点"],
-                        "conviction": body.get("conviction", 3), "time_horizon": body.get("time_horizon", "中期"),
-                        "source_conversation_id": result["conversation_id"], "source_message_id": source.get("id") if source else None,
-                    })
-                return self._json(result, 201)
-            if path == "/api/ideas":
-                return self._json(self.app.db.save_idea(body), 201)
-            return self._error("API 路径不存在", 404)
+            max_size = 50_000_000 if path in LARGE_BODY_POST_PATHS else 2_000_000
+            body = self._body(max_size)
+            result = dispatch_route("POST", path, app=self.app, body=body)
+            if result is None:
+                return self._error("API 路径不存在", 404)
+            status, payload = result
+            return self._json(payload, status)
+        except ApiError as exc:
+            self._error(exc.message, exc.status)
         except PermissionError as exc:
             self._error(str(exc), 415)
         except ConflictError as exc:
@@ -889,30 +606,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             body = self._body()
-            session_match = re.fullmatch(r"/api/research-sessions/([a-f0-9]+)", path)
-            if session_match:
-                return self._json(self.app.sessions.set_questions(session_match.group(1), body.get("questions", [])))
-            match = re.fullmatch(r"/api/profiles/([\w-]+)", path)
-            if match:
-                body["id"] = match.group(1)
-                profile = self.app.db.save_profile(body)
-                profile["key_present"] = False if is_keyless_profile(profile) else self.app.secrets.has(profile["id"])
-                return self._json(profile)
-            match = re.fullmatch(r"/api/catalysts/([\w-]+)", path)
-            if match:
-                item = self.app.db.save_catalyst(body, event_id=match.group(1))
-                return self._json({"item": item, "catalysts": self.app.db.list_catalysts()})
-            match = re.fullmatch(r"/api/briefings/([\w-]+)", path)
-            if match:
-                if "enabled" in body and len(body) == 1:
-                    item = self.app.db.toggle_briefing(match.group(1), bool(body["enabled"]))
-                else:
-                    item = self.app.db.save_briefing(body, briefing_id=match.group(1))
-                return self._json({"item": item, "briefings": self.app.db.list_briefings()})
-            match = re.fullmatch(r"/api/ideas/(\d+)", path)
-            if match:
-                return self._json(self.app.db.save_idea(body, int(match.group(1))))
-            return self._error("API 路径不存在", 404)
+            result = dispatch_route("PUT", path, app=self.app, body=body)
+            if result is None:
+                return self._error("API 路径不存在", 404)
+            status, payload = result
+            return self._json(payload, status)
+        except ApiError as exc:
+            self._error(exc.message, exc.status)
         except PermissionError as exc:
             self._error(str(exc), 415)
         except Exception as exc:
@@ -923,26 +623,13 @@ class AdvisorRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         try:
-            match = re.fullmatch(r"/api/reports/(\d+)", path)
-            if match:
-                result = self.app.reports.delete(int(match.group(1)))
-                result["reports"] = self.app.db.list_reports()
-                return self._json(result)
-            match = re.fullmatch(r"/api/profiles/([\w-]+)/key", path)
-            if match:
-                return self._json({"deleted": self.app.secrets.delete(match.group(1)), "key_present": False})
-            if path == "/api/datasources/eastmoney/key":
-                return self._json({"deleted": self.app.secrets.delete_data_source("eastmoney"), "key_present": False})
-            match = re.fullmatch(r"/api/catalysts/([\w-]+)", path)
-            if match:
-                return self._json({"deleted": self.app.db.delete_catalyst(match.group(1)), "catalysts": self.app.db.list_catalysts()})
-            match = re.fullmatch(r"/api/watchlist/([\w.-]+)", path)
-            if match:
-                return self._json({"deleted": self.app.db.delete_watchlist_item(match.group(1)), "watchlist": self.app.db.list_watchlist()})
-            match = re.fullmatch(r"/api/briefings/([\w-]+)", path)
-            if match:
-                return self._json({"deleted": self.app.db.delete_briefing(match.group(1)), "briefings": self.app.db.list_briefings()})
-            self._error("API 路径不存在", 404)
+            result = dispatch_route("DELETE", path, app=self.app)
+            if result is None:
+                return self._error("API 路径不存在", 404)
+            status, payload = result
+            return self._json(payload, status)
+        except ApiError as exc:
+            self._error(exc.message, exc.status)
         except ValueError as exc:
             self._error(str(exc), 404 if str(exc) == "报告不存在" else 400)
         except Exception as exc:

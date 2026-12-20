@@ -915,13 +915,18 @@ def test_uploaded_cninfo_document_is_prioritized_when_reader_budget_is_tight(tmp
     assert meta["documents"][0]["included_chars"] > 0
 
 
-def test_server_wires_stock_routes_and_bootstrap():
-    project_root = Path(__file__).resolve().parents[1]
-    source = (project_root / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
+def test_server_wires_stock_routes_and_bootstrap(tmp_path):
+    from advisor.web.routes import list_registered_routes
+    from advisor.web.server import AdvisorWebApp
+    from advisor.web.db import ResearchDatabase
+    from advisor.web.secrets import MemorySecretStore
 
-    assert "StockDeepDiveService" in source
-    assert '"stock_reports": self.db.list_stock_deep_dive_reports()' in source
-    assert 'path == "/api/stocks/reports"' in source
-    assert 'path == "/api/stocks/reports/generate"' in source
-    assert 'path == "/api/stocks/documents/upload"' in source
-    assert 're.fullmatch(r"/api/stocks/reports/([a-f0-9]+)", path)' in source
+    routes = list_registered_routes()
+    assert "/api/stocks/reports" in routes["GET"]["exact"]
+    assert "/api/stocks/reports/generate" in routes["POST"]["exact"]
+    assert "/api/stocks/documents/upload" in routes["POST"]["exact"]
+    assert r"/api/stocks/reports/([a-f0-9]+)" in routes["GET"]["patterns"]
+
+    app = AdvisorWebApp(tmp_path, db=ResearchDatabase(tmp_path / "advisor.sqlite3"), secrets=MemorySecretStore())
+    assert isinstance(app.stocks, StockDeepDiveService)
+    assert "stock_reports" in app.bootstrap()

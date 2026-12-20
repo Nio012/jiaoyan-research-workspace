@@ -130,13 +130,22 @@ def test_load_project_env_loads_dotenv_without_overriding_explicit_env(tmp_path:
 
 
 def test_research_database_has_zero_duplicate_methods():
-    db_src = Path(__file__).resolve().parents[1] / "src" / "advisor" / "web" / "db.py"
-    tree = ast.parse(db_src.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "ResearchDatabase":
-            names = [item.name for item in node.body if isinstance(item, ast.FunctionDef)]
-            dups = [name for name in set(names) if names.count(name) > 1]
-            assert dups == []
+    web_dir = Path(__file__).resolve().parents[1] / "src" / "advisor" / "web"
+    db_files = sorted(web_dir.glob("db*.py"))
+    assert len(db_files) >= 5
+    seen_across_mixins: dict[str, list[str]] = {}
+    for file_path in db_files:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                names = [item.name for item in node.body if isinstance(item, ast.FunctionDef)]
+                dups = [name for name in set(names) if names.count(name) > 1]
+                assert dups == [], f"{file_path.name}:{node.name} has duplicate methods: {dups}"
+                for name in names:
+                    if not name.startswith("__"):
+                        seen_across_mixins.setdefault(name, []).append(f"{file_path.name}:{node.name}")
+    cross_dups = {k: v for k, v in seen_across_mixins.items() if len(v) > 1}
+    assert cross_dups == {}, f"Cross-mixin duplicate methods detected: {cross_dups}"
 
 
 def test_llm_client_refuses_silent_mock_when_api_key_missing():

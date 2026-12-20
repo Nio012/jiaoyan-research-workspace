@@ -377,3 +377,99 @@ def test_p2_generate_routes_delegate_to_async_run_and_cap_wait_to_202(tmp_path: 
     time.sleep(0.15)
     final_run = db.get_research_run(payload["run"]["id"])
     assert final_run["status"] == "completed"
+
+
+def test_p2_db_modular_mixins_and_prune_prompt_logs(tmp_path: Path):
+    from advisor.web.db_overview import OverviewMixin
+    from advisor.web.db_reports import ReportsMixin
+    from advisor.web.db_runs import RunsAndJobsMixin
+    from advisor.web.db_workspace import WorkspaceMixin
+
+    assert issubclass(ResearchDatabase, (ReportsMixin, WorkspaceMixin, RunsAndJobsMixin, OverviewMixin))
+
+    db = ResearchDatabase(tmp_path / "prune.sqlite3")
+    with db.connection() as conn:
+        conn.execute(
+            """INSERT INTO prompt_logs
+               (id, request_id, module_name, prompt_version, provider, model_name, input_hash, input_summary,
+                prompt_text, response_text, token_usage, response_format, status, error_message, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("old-1", "req-old-1", "stock", "1.0", "openai", "m", "h1", "s", "p", "ok", "{}", "markdown", "ok", "", "2020-01-01T00:00:00+00:00"),
+        )
+        conn.execute(
+            """INSERT INTO prompt_logs
+               (id, request_id, module_name, prompt_version, provider, model_name, input_hash, input_summary,
+                prompt_text, response_text, token_usage, response_format, status, error_message, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("fresh-1", "req-fresh-1", "stock", "1.0", "openai", "m", "h2", "s", "p", "ok", "{}", "markdown", "ok", "", "2099-01-01T00:00:00+00:00"),
+        )
+        conn.commit()
+
+    deleted = db.prune_prompt_logs(retention_days=30)
+    assert deleted == 1
+    with db.connection() as conn:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM prompt_logs ORDER BY id").fetchall()]
+    assert ids == ["fresh-1"]
+
+
+def test_p2_declarative_router_live_http_dispatch_and_crud(tmp_path: Path):
+    from advisor.web.routes import list_registered_routes
+
+    reg = list_registered_routes()
+    assert len(reg["GET"]["exact"]) >= 20
+    assert len(reg["POST"]["exact"]) >= 20
+    assert len(reg["PUT"]["patterns"]) >= 5
+    assert len(reg["DELETE"]["patterns"]) >= 5
+
+    db = ResearchDatabase(tmp_path / "router.sqlite3")
+    app = AdvisorWebApp(tmp_path, db=db, secrets=MemorySecretStore())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AdvisorRequestHandler)
+    server.app = app  # type: ignore[attr-defined]
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(method: str, path: str, payload: dict | None = None, csrf: bool = False):
+        headers = {"Host": f"127.0.0.1:{port}"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if csrf:
+            headers["X-CSRF-Token"] = app.csrf_token
+        r = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        try:
+            with opener.open(r, timeout=3) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        code, health = req("GET", "/api/health")
+        assert code == 200 and health["ok"] is True
+
+        code, missing = req("GET", "/api/does-not-exist")
+        assert code == 404 and "不存在" in missing["error"]
+
+        # Without CSRF -> 403
+        code, _ = req("POST", "/api/catalysts", {"title": "FOMC", "event_date": "2026-12-25"}, csrf=False)
+        assert code == 403
+
+        # Full CRUD cycle via declarative routes
+        code, created = req("POST", "/api/catalysts", {"title": "FOMC 议息", "event_date": "2026-12-25"}, csrf=True)
+        assert code == 201
+        cid = created["item"]["id"]
+
+        code, items = req("GET", "/api/catalysts")
+        assert code == 200 and any(x["id"] == cid for x in items)
+
+        code, updated = req("PUT", f"/api/catalysts/{cid}", {"title": "FOMC 议息（已更新）", "event_date": "2026-12-26"}, csrf=True)
+        assert code == 200 and updated["item"]["title"] == "FOMC 议息（已更新）"
+
+        code, deleted = req("DELETE", f"/api/catalysts/{cid}", csrf=True)
+        assert code == 200 and deleted["deleted"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
