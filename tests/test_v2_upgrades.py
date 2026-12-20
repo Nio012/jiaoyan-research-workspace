@@ -66,48 +66,51 @@ def test_server_fixes_and_lightweight_pipeline_route(tmp_path):
     assert profile["key_present"] is False
 
 
-def test_frontend_etf_style_and_bug_fixes():
-    html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    css = (ROOT / "src" / "advisor" / "web" / "static" / "styles.css").read_text(encoding="utf-8")
-    js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+def test_frontend_etf_style_and_bug_fixes(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, assert_valid_javascript, inspect_html
 
-    assert 'rel="icon"' in html
-    assert 'id="topbar-pipeline-pill"' in html
-    assert 'id="copy-report"' in html
-    assert 'id="copy-stock-report"' in html
-    assert 'id="copy-industry-report"' in html
-    assert 'id="stock-search"' in html
-    assert 'id="industry-search"' in html
-    assert "0 / 11" in html
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, headers, html = srv.get_text("/")
+        assert status == 200
+        assert headers.get("X-Content-Type-Options") == "nosniff"
+        dom = inspect_html(html)
+        assert {
+            "topbar-pipeline-pill",
+            "copy-report",
+            "copy-stock-report",
+            "copy-industry-report",
+            "stock-search",
+            "industry-search",
+        }.issubset(dom.ids)
 
-    assert "--bg: #f3f5f9;" in css
-    assert "--primary: #2563eb;" in css
-    assert "#7c1d1c" in css
-    assert ".table-wrap" in css
+        css_status, css_headers, css = srv.get_text("/styles.css")
+        assert css_status == 200 and len(css) > 1000
+        assert css_headers.get("X-Content-Type-Options") == "nosniff"
 
-    assert 'api("/api/pipeline")' in js
-    assert "function newProfile()" in js
-    assert "updateProfileEngine();" in js.split("function newProfile()")[1].split("function renderResearchSessions")[0]
-    assert 'class="table-wrap"' in js
-    assert "todayShanghaiDate()" in js
+        js_status, _, js = srv.get_text("/app.js")
+        assert js_status == 200
+        assert_valid_javascript(js)
+
+        pipe_status, pipe = srv.get_json("/api/pipeline")
+        assert pipe_status == 200 and "pipeline" in pipe
 
 
-def test_etf_workspace_integration_assets():
-    from advisor.web.routes import list_registered_routes
+def test_etf_workspace_integration_assets(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    css = (ROOT / "src" / "advisor" / "web" / "static" / "styles.css").read_text(encoding="utf-8")
-    js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     launcher = ROOT / "scripts" / "launch_workspace.sh"
-
-    assert "/api/etf/status" in list_registered_routes()["GET"]["exact"]
-    assert 'data-view="etf"' in html
-    assert 'id="view-etf"' in html
-    assert 'id="etf-frame"' in html
-    assert 'id="open-etf-window"' in html
-    assert "body.etf-mode .subbar" in css
-    assert 'api("/api/etf/status")' in js
     assert launcher.is_file()
+
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert "etf" in dom.data_views
+        assert {"view-etf", "etf-frame", "open-etf-window"}.issubset(dom.ids)
+
+        etf_code, etf = srv.get_json("/api/etf/status")
+        assert etf_code == 200
+        assert {"online", "url", "embed_url"}.issubset(etf.keys())
 
 
 def test_agy_cli_and_fuyao_discovery(tmp_path):
@@ -174,28 +177,44 @@ def test_overview_db_crud_and_portfolio_health(tmp_path):
     assert len(db.list_overview_syntheses()) == 1
 
 
-def test_decision_overview_frontend_assets():
-    html = (ROOT / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    js = (ROOT / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    assert 'data-view="overview"' in html
-    assert 'data-view="reports">盘前推演</button>' not in html
-    assert 'id="view-overview"' in html
-    assert 'id="ov-refresh-mode"' in html
-    assert 'id="ov-rot-top-tbody"' in html
-    assert 'id="ov-ovs-tbody"' in html
-    assert 'id="ov-geo-news-list"' in html
-    assert 'id="ov-legacy-report-history"' in html
-    assert 'id="ov-synthesize"' in html
-    assert 'id="ov-omo-form"' in html
-    assert 'id="ov-brief-form"' in html
-    assert 'value="agy_cli"' in html
-    assert 'id="ov-cat-form"' in html
-    assert 'id="ov-wl-form"' in html
-    assert "/api/overview/full-run" in js
-    assert "/api/overview/omo" in js
-    assert "/api/briefings" in js
-    assert "/api/catalysts" in js
-    assert "/api/watchlist" in js
+def test_decision_overview_frontend_assets(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
+
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert "overview" in dom.data_views
+        assert "reports" not in dom.data_views
+        assert {
+            "view-overview",
+            "ov-refresh-mode",
+            "ov-rot-top-tbody",
+            "ov-ovs-tbody",
+            "ov-geo-news-list",
+            "ov-legacy-report-history",
+            "ov-synthesize",
+            "ov-omo-form",
+            "ov-brief-form",
+            "ov-cat-form",
+            "ov-wl-form",
+        }.issubset(dom.ids)
+
+        code, ov = srv.get_json("/api/overview?refresh_mode=smart")
+        assert code == 200 and "macro" in ov
+
+        code, _ = srv.post_json("/api/overview/omo", {})
+        assert code == 400
+
+        code, wl = srv.post_json(
+            "/api/watchlist",
+            {"stock_code": "002138", "stock_name": "顺络电子", "portfolio_role": "观察池", "target_weight_pct": 10},
+        )
+        assert code == 201 and wl["item"]["stock_code"] == "002138.SZ"
+
+        for endpoint in ("/api/briefings", "/api/catalysts", "/api/watchlist"):
+            c, items = srv.get_json(endpoint)
+            assert c == 200 and isinstance(items, list)
 
 
 def test_pboc_omo_parser_and_briefing_pipeline_crud(tmp_path):

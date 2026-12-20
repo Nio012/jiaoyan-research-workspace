@@ -161,22 +161,44 @@ def test_trade_attribution_saves_trade_and_review_metrics(tmp_path):
     assert db.list_trade_attributions()[0]["trade_record_id"] == trade["id"]
 
 
-def test_frontend_wires_industry_and_attribution_pages():
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    server = (project_root / "src" / "advisor" / "web" / "server.py").read_text(encoding="utf-8")
+def test_frontend_wires_industry_and_attribution_pages(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    assert 'data-view="industry"' in html
-    assert 'id="view-industry"' in html
-    assert 'id="generate-industry-report"' in html
-    assert "/api/research-runs" in script
-    assert "/api/industry/reports" in script
-    assert 'data-view="attribution"' in html
-    assert 'id="view-attribution"' in html
-    assert 'id="save-trade"' in html
-    assert 'id="generate-attribution"' in html
-    assert "/api/attribution/trades" in script
-    assert "/api/attribution/reviews/generate" in script
-    assert "IndustryChainService" in server
-    assert "AttributionService" in server
+    with LiveAdvisorServer(tmp_path) as srv:
+        assert isinstance(srv.app.industry, IndustryChainService)
+        assert isinstance(srv.app.attribution, AttributionService)
+
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert {"industry", "attribution"}.issubset(dom.data_views)
+        assert {
+            "view-industry",
+            "generate-industry-report",
+            "view-attribution",
+            "save-trade",
+            "generate-attribution",
+        }.issubset(dom.ids)
+
+        code, ind_reports = srv.get_json("/api/industry/reports")
+        assert code == 200 and isinstance(ind_reports, list)
+
+        code, saved = srv.post_json(
+            "/api/attribution/trades",
+            {
+                "stock_code": "300408.SZ",
+                "stock_name": "三环集团",
+                "trade_date": "2026-12-18",
+                "direction": "buy",
+                "price": 38.5,
+                "quantity": 1000,
+                "reason": "MLCC 稼动率改善",
+            },
+        )
+        assert code == 201 and saved["trade"]["stock_code"] == "300408.SZ"
+
+        code, trades = srv.get_json("/api/attribution/trades")
+        assert code == 200 and len(trades) == 1
+
+        code, reviews = srv.get_json("/api/attribution/reviews")
+        assert code == 200 and isinstance(reviews, list)

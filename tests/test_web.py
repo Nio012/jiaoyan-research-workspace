@@ -116,42 +116,55 @@ def test_industry_batches_cover_55_industries_five_at_a_time(tmp_path):
     assert len(connector.queries) == 11
 
 
-def test_frontend_wires_data_source_and_background_job_controls():
-    project_root = Path(__file__).resolve().parents[1]
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+def test_frontend_wires_data_source_and_background_job_controls(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    assert "/api/datasources/eastmoney/key" in script
-    assert "/api/jobs/start" in script
-    assert "/cancel" in script
-    assert "setInterval" in script
-    assert "window_start" in script
-    assert "stale" in script
-    assert 'id="run-premarket"' in (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    assert 'id="run-indexes"' in (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "startJob(\"indexes\")" in script
-    assert "premarket" in script
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert {"run-premarket", "run-indexes"}.issubset(dom.ids)
 
+        code, saved = srv.post_json("/api/datasources/eastmoney/key", {"api_key": "em-smoke-key"})
+        assert code == 200 and saved["key_present"] is True
 
-def test_frontend_premarket_merged_into_overview_with_distinct_controls():
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        code, pipe = srv.get_json("/api/pipeline")
+        assert code == 200 and pipe["datasources"]["eastmoney"]["key_present"] is True
 
-    assert 'data-view="reports"' not in html
-    assert "智能补拉 19 批" in html
-    assert "一键全量推演" in html
-    assert 'id="run-premarket"' in html
-    assert 'id="ov-refresh-mode"' in html
-    assert "refresh_mode" in script
+        code, jobs = srv.get_json("/api/jobs")
+        assert code == 200 and isinstance(jobs, list)
+
+        code, deleted = srv.delete_json("/api/datasources/eastmoney/key")
+        assert code == 200 and deleted["key_present"] is False
 
 
-def test_frontend_uses_jiaoyan_research_brand():
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+def test_frontend_premarket_merged_into_overview_with_distinct_controls(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    assert "<title>椒盐研究 · A股研究工作台</title>" in html
-    assert "<strong>椒盐研究</strong>" in html
-    assert "澄明研究" not in html
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert "reports" not in dom.data_views
+        assert "overview" in dom.data_views
+        assert {"run-premarket", "ov-refresh-mode", "ov-synthesize"}.issubset(dom.ids)
+
+        code, overview = srv.get_json("/api/overview?refresh_mode=smart")
+        assert code == 200
+        assert "macro" in overview and "market_rotation" in overview
+
+
+def test_frontend_uses_jiaoyan_research_brand(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
+
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, headers, html = srv.get_text("/")
+        assert status == 200
+        assert headers.get("Cache-Control") == "no-store"
+        dom = inspect_html(html)
+        assert "椒盐研究" in dom.title
+        assert "澄明研究" not in dom.title
+        assert dom.meta.get("csrf-token") == srv.app.csrf_token
 
 
 def test_bootstrap_exposes_independent_report_profile(tmp_path):
@@ -184,36 +197,44 @@ def test_server_wires_report_generate_and_delete_routes():
     assert hasattr(AdvisorWebApp, "start_and_wait_research_run")
 
 
-def test_frontend_wires_report_generation_and_deletion():
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+def test_frontend_wires_report_generation_and_deletion(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, assert_valid_javascript, inspect_html
 
-    assert 'id="ov-profile"' in html
-    assert 'id="ov-synthesize"' in html
-    assert 'id="ov-legacy-report-history"' in html
-    assert 'id="delete-report"' in html
-    assert "/api/overview/full-run" in script
-    assert "method:'DELETE'" in script
-    assert "Asia/Shanghai" in script
-    assert "formatReportTime" in script
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert {"ov-profile", "ov-synthesize", "ov-legacy-report-history", "delete-report"}.issubset(dom.ids)
+
+        js_status, _, js_text = srv.get_text("/app.js")
+        assert js_status == 200
+        assert_valid_javascript(js_text)
+
+        code, reports = srv.get_json("/api/reports")
+        assert code == 200 and isinstance(reports, list)
+
+        code, missing = srv.delete_json("/api/reports/99999")
+        assert code == 404 and "不存在" in missing["error"]
 
 
-def test_web_wires_fresh_research_runs_and_visible_collection_progress():
+def test_web_wires_fresh_research_runs_and_visible_collection_progress(tmp_path):
     from advisor.web.routes import list_registered_routes
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     routes = list_registered_routes()
-
     assert "/api/research-runs" in routes["GET"]["exact"]
     assert "/api/research-runs" in routes["POST"]["exact"]
     assert r"/api/research-runs/([a-f0-9]+)" in routes["GET"]["patterns"]
     assert hasattr(AdvisorWebApp, "start_research_run")
-    assert "/api/research-runs" in script
-    assert "pollResearchRun" in script
-    assert "progress_completed" in script
-    assert 'id="generate-stock-report"' in html
-    assert 'id="generate-industry-report"' in html
-    assert 'id="ov-synthesize"' in html
+
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert {"generate-stock-report", "generate-industry-report", "ov-synthesize"}.issubset(dom.ids)
+
+        code, runs = srv.get_json("/api/research-runs")
+        assert code == 200 and isinstance(runs, list)
+
+        code, not_found = srv.get_json("/api/research-runs/deadbeef")
+        assert code == 404 and "不存在" in not_found["error"]

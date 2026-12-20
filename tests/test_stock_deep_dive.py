@@ -704,61 +704,59 @@ def test_quote_failure_degrades_to_explicit_data_gap_instead_of_blocking(tmp_pat
     assert result["technical_snapshot"]["quote"]["status"] == "missing"
 
 
-def test_frontend_wires_stock_deep_dive_page():
-    project_root = Path(__file__).resolve().parents[1]
-    html = (project_root / "src" / "advisor" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    script = (project_root / "src" / "advisor" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    styles = (project_root / "src" / "advisor" / "web" / "static" / "styles.css").read_text(encoding="utf-8")
+def test_frontend_wires_stock_deep_dive_page(tmp_path):
+    from http_smoke_helpers import LiveAdvisorServer, inspect_html
 
-    assert 'data-view="stocks"' in html
-    assert 'id="view-stocks"' in html
-    assert "a-stock-data" in html
-    assert 'id="stock-code"' in html
-    assert 'id="stock-name"' not in html
-    assert 'id="stock-document-title"' not in html
-    assert 'id="stock-reader-profile"' in html
-    assert 'id="stock-profile"' in html
-    assert 'id="stock-document-mode"' in html
-    assert 'id="stock-research-mode"' in html
-    assert 'id="profile-context-tokens"' in html
-    assert 'id="profile-output-chars"' in html
-    assert 'id="profile-timeout"' in html
-    assert "输出正文预算" in html
-    assert "API输出Token上限" in html
-    assert 'id="stock-research-mode" value="unified"' in html
-    assert 'id="generate-stock-report"' in html
-    assert 'id="stock-document-file"' in html
-    assert "multiple" in html[html.index('id="stock-document-file"') : html.index('id="stock-document-file"') + 220]
-    assert ".txt" in html and ".doc" in html and ".docx" in html and ".pdf" in html
-    assert 'id="upload-stock-document"' in html
-    assert "历史个股报告" in html
-    assert html.index('id="stock-report-list"') < html.index('class="stock-generator"', html.index('id="view-stocks"'))
-    assert "/api/stocks/documents/upload" in script
-    assert "for (const file of files)" in script
-    assert "/api/research-runs" in script
-    assert "/api/stocks/reports" in script
-    assert "renderStockReports" in script
-    assert "正在粗读年报/季报材料" in script
-    assert "正在精读并生成个股报告" in script
-    assert "formatEta" in script
-    assert "formatElapsed" in script
-    assert "已用" in script
-    assert "预计还需" in script
-    assert 'const researchMode = $("#stock-research-mode").value;' in script
-    assert 'const readerProfile = $("#stock-reader-profile").value;' in script
-    assert 'const documentMode = $("#stock-document-mode").value;' in script
-    assert 'const stockName = $("#stock-name").value.trim();' not in script
-    assert 'const title = $("#stock-document-title").value.trim();' not in script
-    assert 'context_tokens: Number($("#profile-context-tokens").value)' in script
-    assert 'output_char_budget: Number($("#profile-output-chars").value)' in script
-    assert 'timeout: Number($("#profile-timeout").value)' in script
-    assert "reader_profile_id: readerProfile" in script
-    assert "document_mode: documentMode" in script
-    assert "research_mode: researchMode" in script
-    assert "report.report_chars" in script
-    assert "可能不完整" in script
-    assert "report.report_json?.research_mode" in script
-    assert ".report-browser{overflow:auto}" in styles
+    with LiveAdvisorServer(tmp_path) as srv:
+        status, _, html = srv.get_text("/")
+        assert status == 200
+        dom = inspect_html(html)
+        assert "stocks" in dom.data_views
+        assert {
+            "view-stocks",
+            "stock-code",
+            "stock-reader-profile",
+            "stock-profile",
+            "stock-document-mode",
+            "stock-research-mode",
+            "profile-context-tokens",
+            "profile-output-chars",
+            "profile-timeout",
+            "generate-stock-report",
+            "stock-document-file",
+            "upload-stock-document",
+            "stock-report-list",
+        }.issubset(dom.ids)
+        assert "stock-name" not in dom.ids
+        assert "stock-document-title" not in dom.ids
+
+        # End-to-end import + list + detail via live HTTP server
+        code, imported = srv.post_json(
+            "/api/stocks/reports/import",
+            {
+                "stock_code": "002138",
+                "stock_name": "顺络电子",
+                "report_markdown": "# 顺络电子深度研究\n结论摘要",
+            },
+        )
+        assert code == 201
+        rid = imported["report"]["id"]
+
+        code, items = srv.get_json("/api/stocks/reports?q=顺络")
+        assert code == 200 and any(item["id"] == rid for item in items)
+
+        code, detail = srv.get_json(f"/api/stocks/reports/{rid}")
+        assert code == 200 and detail["stock_code"] == "002138.SZ"
+
+        code, uploaded = srv.post_json(
+            "/api/stocks/documents/upload",
+            {
+                "stock_code": "002138",
+                "filename": "2026年一季报摘要.txt",
+                "content_base64": base64.b64encode("营业收入同比增长 18%，汽车电子放量。".encode("utf-8")).decode("ascii"),
+            },
+        )
+        assert code == 201 and uploaded["stock_code"] == "002138.SZ"
 
 
 def test_generate_from_sealed_snapshot_does_not_call_connectors(tmp_path):
