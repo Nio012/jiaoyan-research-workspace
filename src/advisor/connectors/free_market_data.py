@@ -523,12 +523,86 @@ def fetch_free_55_industry_rotation(
     mapping_path = Path(project_root) / "config" / "eastmoney_industry_mapping.yaml"
     mapping = load_mapping(mapping_path) if mapping_path.exists() else {}
     boards = fetch_eastmoney_all_boards("industry", max_pages=6)
+    as_of_date = latest_cn_closed_trading_day(current).isoformat()
     if not boards:
-        return {}
+        # push2 clist 偶发限流时，自动通过静态/缓存 55 行业 BK 代码目录直连 push2his 120 日历史接口兜底
+        if not enrich_horizon or os.environ.get("ADVISOR_DATA_MODE", "").lower() == "mock":
+            return {}
+        bk_catalog: dict[str, dict[str, str]] = {}
+        catalog_path = Path(project_root) / "config" / "eastmoney_industry_board_codes.json"
+        if catalog_path.is_file():
+            try:
+                raw_cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cat, dict):
+                    bk_catalog = raw_cat
+            except (OSError, json.JSONDecodeError):
+                bk_catalog = {}
+        if not bk_catalog:
+            proc_dir = Path(project_root) / "data_cache" / "processed"
+            for old_f in sorted(proc_dir.glob("eastmoney_industry_rotation_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    old_d = json.loads(old_f.read_text(encoding="utf-8"))
+                    for r in old_d.get("ranking") or []:
+                        if r.get("industry") and r.get("board_code"):
+                            bk_catalog[str(r["industry"])] = {
+                                "proxy_industry": str(r.get("proxy_industry") or r["industry"]),
+                                "board_code": str(r["board_code"]),
+                            }
+                    if bk_catalog:
+                        break
+                except (OSError, json.JSONDecodeError):
+                    continue
+        if not bk_catalog:
+            return {}
+        seed_rows = [
+            {
+                "industry": ind,
+                "proxy_industry": info.get("proxy_industry") or ind,
+                "board_code": info["board_code"],
+                "is_proxy": ind != (info.get("proxy_industry") or ind),
+                "total_score": 50.0,
+                "formula_version": "v3_horizon_60_120d",
+                "conclusion": "待评分",
+                "dates": [],
+                "changes": [],
+                "latest_change_pct": None,
+                "net_inflows": [],
+                "net_inflow": None,
+            }
+            for ind, info in bk_catalog.items()
+            if info.get("board_code")
+        ]
+        from advisor.analysis.horizon_industry_flow import enrich_industry_rows_multi_horizon
+
+        enriched_rows, horizon_meta = enrich_industry_rows_multi_horizon(
+            seed_rows,
+            project_root=project_root,
+            db=db,
+            fetch_remote_history=True,
+            expected_latest_date=as_of_date,
+        )
+        if not enriched_rows or horizon_meta.get("horizon_covered_count", 0) == 0:
+            return {}
+        hist_dates = [str(r.get("history_as_of") or "") for r in enriched_rows if r.get("history_as_of")]
+        resolved_as_of = max(hist_dates) if hist_dates else as_of_date
+        return {
+            "date": current.date().isoformat(),
+            "data_as_of": resolved_as_of,
+            "formula_version": str(horizon_meta.get("formula_version") or "v3_horizon_60_120d"),
+            "benchmark_return": 0.0,
+            "coverage": round(horizon_meta["horizon_covered_count"] / max(1, len(enriched_rows)), 4),
+            "ranking": enriched_rows,
+            "missing": [],
+            "requested": len(enriched_rows),
+            "generated_at": current.isoformat(timespec="seconds"),
+            "source": f"东方财富push2his 120日历史资金流 + 行业ETF 60/120日申赎（直连周期公式 v3_horizon_60_120d · 覆盖 {horizon_meta['horizon_covered_count']}/{len(enriched_rows)} 行业）",
+            "horizon_meta": horizon_meta,
+            "fresh_batch_count": 11,
+            "total_batches": 11,
+        }
 
     by_name = {b["name"]: b for b in boards}
     # Determine latest trading date from SH index live quote timestamp (fallback to latest closed CN trading day)
-    as_of_date = latest_cn_closed_trading_day(current).isoformat()
     idx_data = _http_get_json(
         "https://push2.eastmoney.com/api/qt/ulist.np/get",
         params={"fltt": 2, "invt": 2, "fields": "f12,f124", "secids": "1.000001"},

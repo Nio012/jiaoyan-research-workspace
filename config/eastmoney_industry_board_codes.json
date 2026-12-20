@@ -1,0 +1,222 @@
+{
+  "旅游酒店": {
+    "proxy_industry": "旅游及景区",
+    "board_code": "BK1272"
+  },
+  "免税": {
+    "proxy_industry": "旅游及景区",
+    "board_code": "BK1272"
+  },
+  "电力": {
+    "proxy_industry": "电力",
+    "board_code": "BK0428"
+  },
+  "公用事业": {
+    "proxy_industry": "电力",
+    "board_code": "BK0428"
+  },
+  "港口": {
+    "proxy_industry": "航运港口",
+    "board_code": "BK0450"
+  },
+  "高速公路": {
+    "proxy_industry": "铁路公路",
+    "board_code": "BK0421"
+  },
+  "中药": {
+    "proxy_industry": "中药Ⅲ",
+    "board_code": "BK1608"
+  },
+  "家电": {
+    "proxy_industry": "白色家电",
+    "board_code": "BK1239"
+  },
+  "交通运输": {
+    "proxy_industry": "物流",
+    "board_code": "BK0422"
+  },
+  "银行": {
+    "proxy_industry": "银行",
+    "board_code": "BK1283"
+  },
+  "银行高股息": {
+    "proxy_industry": "银行",
+    "board_code": "BK1283"
+  },
+  "医药生物": {
+    "proxy_industry": "化学制药",
+    "board_code": "BK0465"
+  },
+  "创新药": {
+    "proxy_industry": "化学制药",
+    "board_code": "BK0465"
+  },
+  "煤炭": {
+    "proxy_industry": "煤炭开采",
+    "board_code": "BK1250"
+  },
+  "煤炭高股息": {
+    "proxy_industry": "煤炭开采",
+    "board_code": "BK1250"
+  },
+  "食品饮料": {
+    "proxy_industry": "食品加工",
+    "board_code": "BK1280"
+  },
+  "白酒": {
+    "proxy_industry": "白酒Ⅲ",
+    "board_code": "BK1575"
+  },
+  "保险": {
+    "proxy_industry": "保险Ⅲ",
+    "board_code": "BK1358"
+  },
+  "家居": {
+    "proxy_industry": "家居用品",
+    "board_code": "BK0440"
+  },
+  "稀土": {
+    "proxy_industry": "小金属",
+    "board_code": "BK1027"
+  },
+  "CRO": {
+    "proxy_industry": "医疗服务",
+    "board_code": "BK0727"
+  },
+  "医疗器械": {
+    "proxy_industry": "医疗器械",
+    "board_code": "BK1041"
+  },
+  "建材": {
+    "proxy_industry": "建筑材料",
+    "board_code": "BK1208"
+  },
+  "建筑": {
+    "proxy_industry": "建筑装饰",
+    "board_code": "BK1209"
+  },
+  "有色金属": {
+    "proxy_industry": "工业金属",
+    "board_code": "BK1287"
+  },
+  "铜": {
+    "proxy_industry": "工业金属",
+    "board_code": "BK1287"
+  },
+  "铝": {
+    "proxy_industry": "工业金属",
+    "board_code": "BK1287"
+  },
+  "电网设备": {
+    "proxy_industry": "电网设备",
+    "board_code": "BK0457"
+  },
+  "化工": {
+    "proxy_industry": "化学制品",
+    "board_code": "BK0538"
+  },
+  "石油石化": {
+    "proxy_industry": "炼化及贸易",
+    "board_code": "BK1274"
+  },
+  "钢铁": {
+    "proxy_industry": "普钢",
+    "board_code": "BK1226"
+  },
+  "低空经济": {
+    "proxy_industry": "航空装备Ⅲ",
+    "board_code": "BK1384"
+  },
+  "农业": {
+    "proxy_industry": "养殖业",
+    "board_code": "BK1259"
+  },
+  "半导体": {
+    "proxy_industry": "半导体",
+    "board_code": "BK1036"
+  },
+  "证券": {
+    "proxy_industry": "证券Ⅲ",
+    "board_code": "BK1366"
+  },
+  "运营商": {
+    "proxy_industry": "通信服务",
+    "board_code": "BK0736"
+  },
+  "消费电子": {
+    "proxy_industry": "消费电子",
+    "board_code": "BK1037"
+  },
+  "工业母机": {
+    "proxy_industry": "通用设备",
+    "board_code": "BK0545"
+  },
+  "传媒 / 游戏 / AI 应用": {
+    "proxy_industry": "传媒",
+    "board_code": "BK0486"
+  },
+  "房地产": {
+    "proxy_industry": "房地产开发",
+    "board_code": "BK0451"
+  },
+  "光伏": {
+    "proxy_industry": "光伏设备",
+    "board_code": "BK1031"
+  },
+  "黄金": {
+    "proxy_industry": "贵金属",
+    "board_code": "BK0732"
+  },
+  "锂电池": {
+    "proxy_industry": "电池",
+    "board_code": "BK1033"
+  },
+  "储能": {
+    "proxy_industry": "电池",
+    "board_code": "BK1033"
+  },
+  "风电": {
+    "proxy_industry": "风电设备",
+    "board_code": "BK1032"
+  },
+  "计算机软件": {
+    "proxy_industry": "软件开发",
+    "board_code": "BK0737"
+  },
+  "数据要素": {
+    "proxy_industry": "软件开发",
+    "board_code": "BK0737"
+  },
+  "云计算 / IDC": {
+    "proxy_industry": "软件开发",
+    "board_code": "BK0737"
+  },
+  "网络安全": {
+    "proxy_industry": "软件开发",
+    "board_code": "BK0737"
+  },
+  "新能源车": {
+    "proxy_industry": "汽车零部件",
+    "board_code": "BK0481"
+  },
+  "汽车零部件": {
+    "proxy_industry": "汽车零部件",
+    "board_code": "BK0481"
+  },
+  "AI 算力": {
+    "proxy_industry": "通信设备",
+    "board_code": "BK0448"
+  },
+  "光模块 / CPO": {
+    "proxy_industry": "通信设备",
+    "board_code": "BK0448"
+  },
+  "通信设备": {
+    "proxy_industry": "通信设备",
+    "board_code": "BK0448"
+  },
+  "机器人": {
+    "proxy_industry": "自动化设备",
+    "board_code": "BK1237"
+  }
+}

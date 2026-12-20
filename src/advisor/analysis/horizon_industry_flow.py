@@ -13,27 +13,27 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 # 55 行业（申万/东财行业名称关键词） -> etf_flow.db 中的行业主题/风格 ETF 分组映射
 # 优先匹配具体子主题，以便把 20D/60D/120D 交易所硬申赎资金精准映射到具体行业
 INDUSTRY_TO_ETF_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("半导体/芯片", ("半导体", "集成电路", "芯片"), ("588200", "512480", "512760")),
-    ("通信/算力", ("通信设备", "通信服务", "通信", "光模块", "算力"), ("515880", "515050")),
-    ("计算机/AI", ("软件开发", "互联网服务", "计算机设备", "计算机", "人工智能"), ("512720", "515980", "515000")),
-    ("电子/元件", ("消费电子", "电子元件", "光学光电子", "电子化学品", "电子"), ("515000", "512480", "515880")),
+    ("半导体/芯片", ("半导体", "集成电路", "芯片", "存储", "晶圆"), ("588200", "512480", "512760")),
+    ("通信/算力", ("通信设备", "通信服务", "通信", "光模块", "光通信", "算力", "电信", "运营商"), ("515880", "515050")),
+    ("计算机/AI", ("软件开发", "互联网服务", "计算机设备", "计算机", "人工智能", "AI", "信创", "数据"), ("512720", "515980", "515000")),
+    ("电子/元件", ("消费电子", "电子元件", "光学光电子", "电子化学品", "PCB", "面板", "电子"), ("515000", "512480", "515880")),
     ("传媒/游戏", ("文化传媒", "游戏", "影视", "传媒"), ("512980",)),
-    ("机器人/自动化", ("通用设备", "专用设备", "自动化设备", "仪器仪表", "电机", "机械"), ("562500",)),
-    ("光伏/风电/电网", ("光伏设备", "风电设备", "电网设备", "电源设备", "电力设备"), ("515790", "516160")),
-    ("电池/新能源车", ("电池", "能源金属", "汽车整车", "汽车零部件", "汽车服务", "汽车"), ("515030", "516110", "516160")),
-    ("国防军工", ("航天航空", "船舶制造", "国防军工", "军工"), ("512660", "512710")),
-    ("医药医疗", ("医疗器械", "医疗服务", "化学制药", "生物制品", "医药商业", "医药"), ("512170", "512010", "512290")),
+    ("机器人/自动化", ("通用设备", "专用设备", "自动化设备", "仪器仪表", "电机", "机械", "机器人", "工控"), ("562500",)),
+    ("光伏/风电/电网", ("光伏设备", "光伏", "风电设备", "风电", "电网设备", "电网", "电源设备", "电力设备", "储能"), ("515790", "516160")),
+    ("电池/新能源车", ("电池", "锂电", "能源金属", "新能源车", "汽车整车", "汽车零部件", "汽车服务", "汽车", "汽配"), ("515030", "516110", "516160")),
+    ("国防军工", ("航天航空", "船舶制造", "国防军工", "军工", "航空", "航发"), ("512660", "512710")),
+    ("医药医疗", ("医疗器械", "医疗服务", "化学制药", "生物制品", "医药商业", "创新药", "CXO", "医药", "医疗"), ("512170", "512010", "512290")),
     ("中药", ("中药",), ("560080", "512010")),
     ("煤炭", ("煤炭行业", "煤炭"), ("515220",)),
-    ("有色/贵金属", ("有色金属", "小金属", "贵金属", "黄金"), ("512400", "518880")),
-    ("化工", ("化学制品", "化学原料", "化学纤维", "塑料制品", "橡胶制品", "农化制品", "基础化工", "石油行业", "化肥"), ("516020",)),
+    ("有色/贵金属", ("有色金属", "小金属", "贵金属", "黄金", "铜", "铝", "稀土", "有色"), ("512400", "518880")),
+    ("化工", ("化学制品", "化学原料", "化学纤维", "塑料制品", "橡胶制品", "农化制品", "基础化工", "石油", "石化", "化工", "化肥"), ("516020",)),
     ("钢铁", ("钢铁行业", "钢铁"), ("515210",)),
-    ("房地产", ("房地产开发", "房地产服务", "房地产"), ("512200",)),
-    ("基建/建材", ("工程建设", "水泥建材", "装修建材", "工程机械", "工程咨询", "建筑"), ("516970",)),
-    ("白酒/食品饮料", ("酿酒行业", "食品饮料", "商业百货", "美容护理", "家电行业", "家用轻工", "食品", "商贸零售"), ("512690", "515170", "510150")),
-    ("券商/非银", ("证券", "多元金融", "保险", "非银金融"), ("512880", "512000", "512070")),
+    ("房地产", ("房地产开发", "房地产服务", "房地产", "地产"), ("512200",)),
+    ("基建/建材", ("工程建设", "水泥建材", "装修建材", "工程机械", "工程咨询", "建筑", "建材", "基建"), ("516970",)),
+    ("白酒/食品饮料", ("白酒", "酿酒行业", "酿酒", "食品饮料", "商业百货", "美容护理", "家电行业", "家电", "家用轻工", "食品", "商贸零售", "零售", "免税", "旅游"), ("512690", "515170", "510150")),
+    ("券商/非银", ("证券", "券商", "多元金融", "保险", "非银"), ("512880", "512000", "512070")),
     ("银行", ("银行",), ("512800",)),
-    ("红利/公用交通", ("电力行业", "燃气", "公用事业", "铁路公路", "航运港口", "交运", "物流"), ("510880", "512890", "515950")),
+    ("红利/公用交通", ("电力行业", "电力", "燃气", "公用事业", "铁路", "公路", "高速", "港口", "航运", "交运", "物流", "水电", "核电"), ("510880", "512890", "515950")),
 )
 
 
@@ -261,6 +261,7 @@ def compute_etf_multi_horizon_flows(
             "benchmark_hs300": hs300_ret,
             "category_summary": cat_summary,
             "groups": groups,
+            "by_code": etf_metrics,
             "etf_count": len(etf_metrics),
         }
     finally:
@@ -541,18 +542,18 @@ def enrich_industry_rows_multi_horizon(
             cached_dates = {}
 
     histories: dict[str, list[dict[str, Any]]] = {}
-    to_fetch: list[tuple[str, str]] = []
+    to_fetch: dict[str, str] = {}
     for row in rows:
         code = str(row.get("board_code") or row.get("code") or "").strip()
         name = str(row.get("industry") or row.get("name") or "").strip()
-        if not code:
+        if not code or code in histories or code in to_fetch:
             continue
         last_d, cnt = cached_dates.get(code, ("", 0))
         is_fresh = cnt >= 60 and (not expected_latest_date or last_d >= expected_latest_date)
         if is_fresh and db is not None and hasattr(db, "get_industry_flow_history"):
             histories[code] = db.get_industry_flow_history(code, limit=130)
         elif fetch_remote_history:
-            to_fetch.append((code, name))
+            to_fetch[code] = name
         elif db is not None and cnt > 0 and hasattr(db, "get_industry_flow_history"):
             histories[code] = db.get_industry_flow_history(code, limit=130)
 
@@ -560,7 +561,7 @@ def enrich_industry_rows_multi_horizon(
     failed_codes: list[str] = []
     if to_fetch:
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(to_fetch)))) as pool:
-            fmap = {pool.submit(fetch_board_120d_history, code): (code, name) for code, name in to_fetch}
+            fmap = {pool.submit(fetch_board_120d_history, code): (code, name) for code, name in to_fetch.items()}
             for fut in as_completed(fmap):
                 code, name = fmap[fut]
                 try:
@@ -595,12 +596,23 @@ def enrich_industry_rows_multi_horizon(
 
         if len(hist) >= 15:
             horizon_covered += 1
+            last_pt = hist[-1]
+            if item.get("latest_change_pct") is None and last_pt.get("pct_chg") is not None:
+                chg_v = round(float(last_pt["pct_chg"]), 2)
+                item["latest_change_pct"] = chg_v
+                item["changes"] = [f"{chg_v:+.2f}%"]
+            if item.get("net_inflow") is None and last_pt.get("main_net_yi") is not None:
+                inf_v = round(float(last_pt["main_net_yi"]), 2)
+                item["net_inflow"] = inf_v
+                item["net_inflows"] = [f"{inf_v:+.2f}亿"]
+            if not item.get("dates") and last_pt.get("trade_date"):
+                item["dates"] = [str(last_pt["trade_date"])]
             metrics = compute_board_multi_horizon_metrics(
                 hist,
                 hs300_returns=hs300_ret,
                 etf_group_info=etf_info,
-                today_change_pct=item.get("change_pct"),
-                today_main_net_yi=item.get("main_net_inflow_yi"),
+                today_change_pct=item.get("latest_change_pct"),
+                today_main_net_yi=item.get("net_inflow"),
             )
             item["short_term_score"] = item.get("total_score")
             item["total_score"] = metrics["horizon_score"]
