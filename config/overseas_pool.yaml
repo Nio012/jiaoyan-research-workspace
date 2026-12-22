@@ -14,6 +14,11 @@ groups:
     博通: AVGO
     台积电: TSM
     阿斯麦: ASML
+  optical_comm:
+    COHR: COHR
+    LITE: LITE
+    FN: FN
+    AAOI: AAOI
   new_energy:
     特斯拉: TSLA
     LIT: LIT

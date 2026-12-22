@@ -440,7 +440,7 @@ function renderOverview() {
   ].join("");
   renderOverviewCacheAudit(rs);
 
-  // --- Thermometer 1: Broad Macro & Policy Liquidity ---
+  // --- Thermometer 1: Broad Macro & Policy Liquidity (精简核心 4 指标) ---
   const bm = macro.broad_macro || {};
   const bonds = bm.bonds || {};
   const glob = bm.global_anchors || {};
@@ -450,61 +450,55 @@ function renderOverview() {
   $("#ov-macro-pin").style.left = `${bmScore != null ? Math.max(2, Math.min(98, Number(bmScore))) : 50}%`;
   $("#ov-macro-regime").textContent = `${bm.regime || "等待数据"} ｜ 利率截止 ${bonds.date || "--"}`;
 
-  const omoBox = $("#ov-omo-box");
   const netOmo = omo.net_injection_yi;
-  omoBox.className = `ov-omo-box ${netOmo > 0 ? "net-pos" : netOmo < 0 ? "net-neg" : ""}`;
-  if (netOmo !== null && netOmo !== undefined) {
-    const dir = netOmo > 0 ? "净投放" : netOmo < 0 ? "净回笼" : "完全对冲（0）";
-    const omoFlags = [
-      omo.auto_parsed ? "自动解析，供核验" : "",
-      omo.cached_fallback ? `缓存回退·${omo.date || "--"}` : omo.stale ? `数据滞后·${omo.date || "--"}` : "",
-    ].filter(Boolean).join(" · ");
-    omoBox.innerHTML = `<b>央行公开市场逆回购（${esc(omo.date || "--")}）：${dir} ${Math.abs(Number(netOmo)).toFixed(0)} 亿元${omoFlags ? ` [${esc(omoFlags)}]` : ""}</b><br><small>当日投放 ${omo.injection_yi ?? "--"} 亿 − 到期 ${omo.maturity_yi ?? "--"} 亿${omo.rate_pct ? ` ｜ 7天利率 ${omo.rate_pct}%` : ""} ｜ 来源：${esc(omo.source || "央行")}</small>`;
-  } else {
-    omoBox.innerHTML = `<b>央行公开市场逆回购（OMO）净投放：暂未自动抓到</b><br><small>${esc(omo.headline || "点击右上角「校准央行 OMO」可 5 秒录入当日投放与到期金额")}</small>`;
-  }
-
+  const omoDir = netOmo > 0 ? "净投放" : netOmo < 0 ? "净回笼" : "对冲";
+  const omoValHtml = netOmo != null
+    ? `<b class="${netOmo > 0 ? "c-down" : netOmo < 0 ? "c-up" : ""}">${omoDir} ${Math.abs(Number(netOmo)).toFixed(0)}亿</b><small>${esc(omo.date || "--")}${omo.rate_pct ? ` · ${omo.rate_pct}%` : ""}</small>`
+    : `<b>待校准</b><small>点右上角「校准 OMO」</small>`;
   const vix = glob.vix?.value;
-  const dxy = glob.dxy?.value;
   const cny = glob.usdcny?.value;
   $("#ov-macro-metrics").innerHTML = `
-    <div class="ov-mini-metric"><span>中国 10Y 国债</span><b>${bonds.cn10y != null ? `${Number(bonds.cn10y).toFixed(2)}%` : "--"}</b><small>2Y: ${bonds.cn2y != null ? `${Number(bonds.cn2y).toFixed(2)}%` : "--"}</small></div>
-    <div class="ov-mini-metric"><span>美国 10Y 美债</span><b class="${bonds.us10y >= 4.5 ? "c-up" : ""}">${bonds.us10y != null ? `${Number(bonds.us10y).toFixed(2)}%` : "--"}</b><small>中美利差 ${bonds.cn_us_spread_bp != null ? `${bonds.cn_us_spread_bp} bp` : "--"}</small></div>
-    <div class="ov-mini-metric"><span>VIX 恐慌指数</span><b class="${vix >= 25 ? "c-up" : vix <= 15 ? "c-down" : ""}">${vix != null ? Number(vix).toFixed(2) : "--"}</b><small>${glob.vix?.change != null ? `日变动 ${fmtSigned(glob.vix.change, 2)}` : "CBOE"}</small></div>
-    <div class="ov-mini-metric"><span>美元指数 DXY</span><b>${dxy != null ? Number(dxy).toFixed(2) : "--"}</b><small>${glob.dxy?.change != null ? `日变动 ${fmtSigned(glob.dxy.change, 2)}` : "--"}</small></div>
-    <div class="ov-mini-metric"><span>美元兑人民币</span><b>${cny != null ? Number(cny).toFixed(3) : "--"}</b><small>${glob.usdcny?.change != null ? `日变动 ${fmtSigned(glob.usdcny.change, 3)}` : "--"}</small></div>
-    <div class="ov-mini-metric"><span>政策快讯条数</span><b>${(bm.policy_news || []).length} 条</b><small>央行 / 证监会 / 美联储</small></div>
+    <div class="ov-mini-metric"><span>央行 OMO 逆回购</span>${omoValHtml}</div>
+    <div class="ov-mini-metric"><span>中国 10Y 国债</span><b>${bonds.cn10y != null ? `${Number(bonds.cn10y).toFixed(2)}%` : "--"}</b><small>中美利差 ${bonds.cn_us_spread_bp != null ? `${bonds.cn_us_spread_bp}bp` : "--"}</small></div>
+    <div class="ov-mini-metric"><span>美国 10Y 美债</span><b class="${bonds.us10y >= 4.5 ? "c-up" : ""}">${bonds.us10y != null ? `${Number(bonds.us10y).toFixed(2)}%` : "--"}</b><small>估值无风险锚</small></div>
+    <div class="ov-mini-metric"><span>VIX / 人民币</span><b class="${vix >= 25 ? "c-up" : vix <= 15 ? "c-down" : ""}">${vix != null ? Number(vix).toFixed(1) : "--"} / ${cny != null ? Number(cny).toFixed(2) : "--"}</b><small>VIX ${glob.vix?.change != null ? fmtSigned(glob.vix.change, 2) : "--"}</small></div>
   `;
   renderScoreComponents("#ov-macro-components", bm.components || []);
 
-  // --- Thermometer 2: A-Share Sentiment & Leverage ---
+  // --- Thermometer 2: A-Share Sentiment & Leverage (精简核心 4 指标) ---
   const ms = macro.market_sentiment || {};
   const margin = ms.margin || {};
   const msScore = ms.score ?? macro.temperature;
   $("#ov-sent-score").textContent = msScore != null ? `${msScore} / 100` : "--";
   $("#ov-sent-pin").style.left = `${msScore != null ? Math.max(2, Math.min(98, Number(msScore))) : 50}%`;
-  $("#ov-sent-regime").textContent = `${ms.regime || macro.regime || "--"} · ${ms.style_hint || macro.style_hint || ""}（历史样本 ${ms.history_days || 0} 天）`;
+  $("#ov-sent-regime").textContent = `${ms.regime || macro.regime || "--"} · ${ms.style_hint || macro.style_hint || ""}`;
 
   const ntBox = $("#ov-nt-box");
   const ntFlow = sig?.nt_flow_20d;
-  ntBox.className = `ov-nt-box ${sig?.signal === "BUY_HIGH_PROB" ? "buy" : sig?.signal === "SELL_TOP_WARN" ? "sell" : ""}`;
+  ntBox.className = `ov-nt-strip ${sig?.signal === "BUY_HIGH_PROB" ? "buy" : sig?.signal === "SELL_TOP_WARN" ? "sell" : ""}`;
   if (sig) {
-    ntBox.innerHTML = `<b>国家队 ETF 20 日净申赎：${fmtSigned(ntFlow, 1, " 亿")} ｜ 沪深300 250日分位 ${Number(sig.hs300_pct_250).toFixed(1)}%</b><br><small>${esc(sig.headline || "")}（创 ${Number(sig.cyb_pct_250).toFixed(1)}% / 科 ${Number(sig.kc50_pct_250).toFixed(1)}%）</small>`;
+    ntBox.innerHTML = `<b>国家队 20D 净申赎 ${fmtSigned(ntFlow, 1, "亿")}</b> ｜ 沪深300分位 ${Number(sig.hs300_pct_250).toFixed(1)}%（创 ${Number(sig.cyb_pct_250).toFixed(1)}% / 科 ${Number(sig.kc50_pct_250).toFixed(1)}%）· ${esc(sig.headline || "")}`;
   } else {
-    ntBox.innerHTML = "<b>国家队 ETF 面板当前离线</b><br><small>启动本地 8766 ETF 服务后自动联动汇金宽基 20 日申赎与价格分位</small>";
+    ntBox.innerHTML = "<b>国家队 ETF 面板离线</b> · 启动本地 8766 服务后自动联动";
   }
 
   const gvd = spreads.growth_vs_dividend_pp;
   const svl = spreads.small_vs_large_pp;
   $("#ov-sent-metrics").innerHTML = `
-    <div class="ov-mini-metric"><span>全 A 两市成交额</span><b>${macro.total_turnover_yi != null ? `${Number(macro.total_turnover_yi).toLocaleString("zh-CN")} 亿` : "--"}</b><small>同花顺沪+深实时</small></div>
+    <div class="ov-mini-metric"><span>全 A 两市成交额</span><b>${macro.total_turnover_yi != null ? `${Number(macro.total_turnover_yi).toLocaleString("zh-CN")} 亿` : "--"}</b><small>同花顺沪+深</small></div>
     <div class="ov-mini-metric"><span>涨跌停 / 封板率</span><b>${sent.limit_up_count ?? "--"}涨/${sent.limit_down_count ?? "--"}跌</b><small>封板率 ${sent.seal_rate_pct != null ? `${sent.seal_rate_pct}%` : "--"} · 炸板 ${sent.limit_break_count ?? "--"}</small></div>
-    <div class="ov-mini-metric"><span>全市场两融余额</span><b>${margin.total_balance_yi != null ? `${Number(margin.total_balance_yi).toLocaleString("zh-CN")} 亿` : "--"}</b><small>单日净买 ${margin.net_buy_yi != null ? fmtSigned(margin.net_buy_yi, 1, " 亿") : "--"}</small></div>
+    <div class="ov-mini-metric"><span>两融余额 &amp; 净买</span><b>${margin.total_balance_yi != null ? `${(Number(margin.total_balance_yi) / 10000).toFixed(2)}万亿` : "--"}</b><small>单日 ${margin.net_buy_yi != null ? fmtSigned(margin.net_buy_yi, 1, "亿") : "--"}</small></div>
     <div class="ov-mini-metric"><span>成长 vs 红利</span><b class="${gvd > 0 ? "c-up" : gvd < 0 ? "c-down" : ""}">${fmtSigned(gvd, 2, " pp")}</b><small>小盘vs大盘 ${fmtSigned(svl, 2, " pp")}</small></div>
-    <div class="ov-mini-metric"><span>最高连板高度</span><b>${sent.max_ladder != null ? `${sent.max_ladder} 连板` : "--"}</b><small>科创vs300 ${fmtSigned(spreads.star_vs_hs300_pp, 2, " pp")}</small></div>
-    <div class="ov-mini-metric"><span>同花顺人气前 5</span><b style="font-size:11.5px;">${(sent.hot_stocks || []).slice(0, 3).join(" / ") || "--"}</b><small>${(sent.hot_stocks || []).slice(3, 5).join(" / ") || "热点标的"}</small></div>
   `;
   renderScoreComponents("#ov-sent-components", ms.components || []);
+
+  // --- Dual-Thermometer Historical Trend × Benchmark Overlay ---
+  if (ov.thermometer_history && (ov.thermometer_history.dates || []).length) {
+    state.thermoHistory = ov.thermometer_history;
+    renderThermometerTrend(state.thermoHistory);
+  } else {
+    loadThermometerHistory();
+  }
 
   // Policy news feed & user briefings inbox
   renderOverviewNews(bm.policy_news || []);
@@ -527,25 +521,52 @@ function renderOverview() {
   // Merged 55-industry rotation, overseas mapping & live geopolitical news
   renderOverviewMarketRotation(ov.market_rotation || {});
 
-  // Sector resonance table (20D / 60D / 120D horizon aligned)
+  // Broad ETF today price + 20D flow quick strip
+  const broadStrip = $("#ov-broad-etf-strip");
+  const broadEtfs = ov.broad_etf_snapshot || [];
+  if (broadStrip) {
+    broadStrip.innerHTML = broadEtfs.length
+      ? broadEtfs.map((b) => {
+          const pCls = b.today_pct > 0 ? "c-up" : b.today_pct < 0 ? "c-down" : "";
+          const fCls = b.flow_20d_yi > 0 ? "c-inflow" : b.flow_20d_yi < 0 ? "c-outflow" : "";
+          return `<span class="ov-broad-chip" title="${esc(b.code)} · 20D涨跌 ${fmtSigned(b.ret_20d_pct, 1, "%")} · ${esc(b.price_flow_regime || "")}">
+            <b>${esc(b.name.replace("ETF", ""))}</b>
+            <span class="${pCls}">${fmtSigned(b.today_pct, 2, "%")}</span>
+            <small class="${fCls}">20D ${fmtSigned(b.flow_20d_yi, 0, "亿")}</small>
+          </span>`;
+        }).join("")
+      : "";
+  }
+
+  // Sector resonance table (Today Price + 20D/60D Return + 20D/60D/120D Flows)
   const sectors = ov.sector_matrix || [];
   const flowCls = (v) => (typeof v === "number" ? (v > 0 ? "c-inflow" : v < 0 ? "c-outflow" : "") : "");
+  const pctCls = (v) => (typeof v === "number" ? (v > 0 ? "c-up" : v < 0 ? "c-down" : "") : "");
+  const regimeCls = (txt) => {
+    const s = String(txt || "");
+    if (s.includes("共振")) return "regime-bull";
+    if (s.includes("吸筹")) return "regime-accum";
+    if (s.includes("派发")) return "regime-dist";
+    if (s.includes("双弱")) return "regime-bear";
+    return "";
+  };
   $("#ov-sector-tbody").innerHTML = sectors.length
     ? sectors.map((row) => {
         const repBtn = row.matched_industry_report_id
-          ? `<button class="link-btn" data-open-ind="${esc(row.matched_industry_report_id)}">查看研报</button>`
-          : '<span class="muted">未覆盖</span>';
-        const f60Pct = row.flow_60d_pct != null ? `<small class="muted"> (${fmtSigned(row.flow_60d_pct, 1, "%")})</small>` : "";
+          ? `<button class="link-btn" data-open-ind="${esc(row.matched_industry_report_id)}">研报</button>`
+          : '<span class="muted">--</span>';
+        const regimeTxt = row.price_flow_regime || row.flow_signal || "--";
         return `<tr>
           <td><b>${esc(row.sector)}</b></td>
-          <td class="${flowCls(row.flow_20d_yi)}">${fmtSigned(row.flow_20d_yi, 2, " 亿")}</td>
-          <td class="${flowCls(row.flow_60d_yi)}">${fmtSigned(row.flow_60d_yi, 2, " 亿")}${f60Pct}</td>
-          <td class="${flowCls(row.flow_120d_yi)}">${fmtSigned(row.flow_120d_yi, 2, " 亿")}</td>
-          <td><span class="tag">${esc(row.flow_signal)}</span></td>
+          <td class="${pctCls(row.today_pct)}"><b>${fmtSigned(row.today_pct, 2, "%")}</b></td>
+          <td><span class="${pctCls(row.ret_20d_pct)}">${fmtSigned(row.ret_20d_pct, 1, "%")}</span> / <span class="${pctCls(row.ret_60d_pct)}">${fmtSigned(row.ret_60d_pct, 1, "%")}</span></td>
+          <td><span class="${flowCls(row.flow_20d_yi)}">${fmtSigned(row.flow_20d_yi, 1, "亿")}</span> / <span class="${flowCls(row.flow_60d_yi)}">${fmtSigned(row.flow_60d_yi, 1, "亿")}</span></td>
+          <td class="${flowCls(row.flow_120d_yi)}">${fmtSigned(row.flow_120d_yi, 1, "亿")}</td>
+          <td><span class="tag ${regimeCls(regimeTxt)}">${esc(regimeTxt)}</span></td>
           <td>${repBtn}</td>
         </tr>`;
       }).join("")
-    : '<tr><td colspan="6" class="muted">ETF 面板未在线且未检测到本地 ETF 申赎库</td></tr>';
+    : '<tr><td colspan="7" class="muted">ETF 面板未在线且未检测到本地 ETF 申赎库</td></tr>';
   $$("#ov-sector-tbody [data-open-ind]").forEach((btn) => {
     btn.onclick = async () => {
       await openIndustryReport(btn.dataset.openInd);
@@ -587,6 +608,217 @@ function renderScoreComponents(selector, comps) {
           <small class="muted">${esc(c.source || "")} · ${esc(c.note || "")}</small>
         </div>`).join("")
     : '<p class="muted">暂无可用子项</p>';
+}
+
+async function loadThermometerHistory(force = false) {
+  const days = Number(state.thermoDays || 60);
+  const bm = $("#ov-trend-benchmark")?.value || state.thermoBenchmark || "sh000300";
+  state.thermoDays = days;
+  state.thermoBenchmark = bm;
+  try {
+    const data = await api(`/api/overview/thermometer-history?days=${days}&benchmark=${encodeURIComponent(bm)}${force ? "&refresh=1" : ""}`);
+    state.thermoHistory = data;
+    renderThermometerTrend(data);
+  } catch (err) {
+    const wrap = $("#ov-trend-chart-wrap");
+    if (wrap) wrap.innerHTML = `<div class="empty-state"><span>历史趋势加载失败：${esc(err.message)}</span></div>`;
+  }
+}
+
+function renderThermometerTrend(hist) {
+  const wrap = $("#ov-trend-chart-wrap");
+  const statsEl = $("#ov-trend-stats");
+  const footEl = $("#ov-trend-foot");
+  if (!wrap || !hist) return;
+
+  const dates = hist.dates || [];
+  const macroArr = hist.macro_scores || [];
+  const sentArr = hist.sentiment_scores || [];
+  const bmPct = hist.benchmark_pct || [];
+  const bmClose = hist.benchmark_close || [];
+  const bmName = hist.benchmark?.name || "沪深300";
+  const mSt = hist.stats?.macro || {};
+  const sSt = hist.stats?.sentiment || {};
+
+  // Sync top thermometer card 5D delta badges
+  const setDeltaBadge = (sel, d5, d20) => {
+    const el = $(sel);
+    if (!el) return;
+    if (d5 == null && d20 == null) {
+      el.textContent = "--";
+      el.className = "ov-delta-pill";
+      return;
+    }
+    const cls = d5 > 0 ? "up" : d5 < 0 ? "down" : "";
+    el.className = `ov-delta-pill ${cls}`;
+    el.textContent = `5D ${fmtSigned(d5, 1)} / 20D ${fmtSigned(d20, 1)}`;
+  };
+  setDeltaBadge("#ov-macro-delta", mSt.delta_5d, mSt.delta_20d);
+  setDeltaBadge("#ov-sent-delta", sSt.delta_5d, sSt.delta_20d);
+
+  const fmtCorr = (v) => (typeof v === "number" ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}` : "--");
+  const corrHint = (r) => {
+    if (typeof r !== "number") return "";
+    if (r <= -0.25) return "偏逆向";
+    if (r >= 0.25) return "偏顺周期";
+    return "弱相关";
+  };
+  if (statsEl) {
+    statsEl.innerHTML = [
+      `<span class="ov-trend-chip macro"><b>宏观温度</b> 5D ${fmtSigned(mSt.delta_5d, 1)} ｜ 20D ${fmtSigned(mSt.delta_20d, 1)} ｜ 区间分位 ${mSt.window_pct_rank ?? "--"}% ｜ 与${esc(bmName)}同期 r=${fmtCorr(mSt.corr_same_day)} · 领先20D r=${fmtCorr(mSt.corr_lead_20d)} ${corrHint(mSt.corr_lead_20d)}</span>`,
+      `<span class="ov-trend-chip sent"><b>情绪温度</b> 5D ${fmtSigned(sSt.delta_5d, 1)} ｜ 20D ${fmtSigned(sSt.delta_20d, 1)} ｜ 区间分位 ${sSt.window_pct_rank ?? "--"}% ｜ 与${esc(bmName)}同期 r=${fmtCorr(sSt.corr_same_day)} · 领先20D r=${fmtCorr(sSt.corr_lead_20d)} ${corrHint(sSt.corr_lead_20d)}</span>`,
+      `<span class="ov-trend-chip bm"><b>${esc(bmName)}</b> 区间涨跌 <b class="${(hist.benchmark?.window_return_pct ?? 0) >= 0 ? "c-up" : "c-down"}">${fmtSigned(hist.benchmark?.window_return_pct, 2, "%")}</b>（截至 ${esc(hist.as_of || "--")}）</span>`,
+    ].join("");
+  }
+  if (footEl) {
+    footEl.textContent = `左轴：双温度计得分（0–100，30 冰点 / 70 过热） ｜ 右轴：${bmName} 区间累计涨跌幅（%） ｜ 领先20D相关性 = 温度计[t] 与指数未来20日收益相关系数（严格无未来函数）。${hist.methodology || ""}`;
+  }
+
+  if (dates.length < 2) {
+    wrap.innerHTML = '<div class="empty-state"><span>暂无足够的历史数据点绘制趋势图</span></div>';
+    return;
+  }
+
+  const showMacro = $("#ov-trend-show-macro")?.checked !== false;
+  const showSent = $("#ov-trend-show-sent")?.checked !== false;
+
+  const W = 980;
+  const H = 218;
+  const padL = 44;
+  const padR = 54;
+  const padT = 16;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const n = dates.length;
+  const xAt = (i) => padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW);
+  const yScore = (v) => padT + (1 - Math.max(0, Math.min(100, v)) / 100) * plotH;
+
+  const validBm = bmPct.filter((v) => typeof v === "number" && !Number.isNaN(v));
+  let bmMin = validBm.length ? Math.min(0, ...validBm) : -5;
+  let bmMax = validBm.length ? Math.max(0, ...validBm) : 5;
+  if (bmMax - bmMin < 2) {
+    bmMin -= 1.5;
+    bmMax += 1.5;
+  } else {
+    const pad = (bmMax - bmMin) * 0.1;
+    bmMin -= pad;
+    bmMax += pad;
+  }
+  const yBm = (v) => padT + (1 - (v - bmMin) / (bmMax - bmMin)) * plotH;
+
+  const buildPath = (arr, yFn) => {
+    let d = "";
+    let started = false;
+    for (let i = 0; i < arr.length; i += 1) {
+      const v = arr[i];
+      if (typeof v !== "number" || Number.isNaN(v)) {
+        started = false;
+        continue;
+      }
+      const x = xAt(i).toFixed(1);
+      const y = yFn(v).toFixed(1);
+      d += started ? ` L${x},${y}` : `M${x},${y}`;
+      started = true;
+    }
+    return d;
+  };
+
+  const bmPath = buildPath(bmPct, yBm);
+  const macroPath = showMacro ? buildPath(macroArr, yScore) : "";
+  const sentPath = showSent ? buildPath(sentArr, yScore) : "";
+
+  // Area under benchmark curve for subtle visual depth
+  let bmArea = "";
+  const firstBmIdx = bmPct.findIndex((v) => typeof v === "number");
+  let lastBmIdx = -1;
+  for (let i = bmPct.length - 1; i >= 0; i -= 1) {
+    if (typeof bmPct[i] === "number") { lastBmIdx = i; break; }
+  }
+  if (bmPath && firstBmIdx >= 0 && lastBmIdx > firstBmIdx) {
+    const baseY = (padT + plotH).toFixed(1);
+    bmArea = `${bmPath} L${xAt(lastBmIdx).toFixed(1)},${baseY} L${xAt(firstBmIdx).toFixed(1)},${baseY} Z`;
+  }
+
+  // Grid & axes labels
+  const scoreTicks = [0, 30, 50, 70, 100];
+  const gridLines = scoreTicks.map((t) => {
+    const y = yScore(t).toFixed(1);
+    const stroke = t === 30 ? "#86efac" : t === 70 ? "#fca5a5" : "#eef2f7";
+    const dash = t === 30 || t === 70 ? 'stroke-dasharray="4 3"' : "";
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${stroke}" stroke-width="1" ${dash} />
+            <text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" font-size="10" fill="#64748b">${t}</text>`;
+  }).join("");
+
+  const bmTicks = [bmMin, (bmMin + bmMax) / 2, bmMax];
+  const rightTicks = bmTicks.map((v) => {
+    const y = yBm(v).toFixed(1);
+    return `<text x="${W - padR + 6}" y="${Number(y) + 3}" text-anchor="start" font-size="10" fill="#2563eb">${v >= 0 ? "+" : ""}${v.toFixed(1)}%</text>`;
+  }).join("");
+
+  const xLabelCount = Math.min(6, n);
+  const xLabels = [];
+  for (let k = 0; k < xLabelCount; k += 1) {
+    const idx = Math.round((k / Math.max(1, xLabelCount - 1)) * (n - 1));
+    const x = xAt(idx).toFixed(1);
+    xLabels.push(`<text x="${x}" y="${H - 7}" text-anchor="middle" font-size="10" fill="#64748b">${esc(dates[idx].slice(5))}</text>`);
+  }
+
+  wrap.innerHTML = `
+    <div class="ov-trend-tooltip" id="ov-trend-tooltip"></div>
+    <svg class="ov-trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" id="ov-trend-svg">
+      ${gridLines}
+      ${rightTicks}
+      ${xLabels.join("")}
+      ${bmArea ? `<path d="${bmArea}" fill="rgba(37, 99, 235, 0.06)" />` : ""}
+      ${bmPath ? `<path d="${bmPath}" fill="none" stroke="#2563eb" stroke-width="1.7" stroke-dasharray="4 2.5" />` : ""}
+      ${macroPath ? `<path d="${macroPath}" fill="none" stroke="#0d9488" stroke-width="2.1" />` : ""}
+      ${sentPath ? `<path d="${sentPath}" fill="none" stroke="#ea580c" stroke-width="2.1" />` : ""}
+      <line id="ov-trend-cursor" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#475569" stroke-width="1" stroke-dasharray="3 2" visibility="hidden" />
+      <rect id="ov-trend-hit" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
+    </svg>
+  `;
+
+  const svg = $("#ov-trend-svg");
+  const hit = $("#ov-trend-hit");
+  const cursor = $("#ov-trend-cursor");
+  const tip = $("#ov-trend-tooltip");
+  if (!svg || !hit || !cursor || !tip) return;
+
+  hit.addEventListener("mousemove", (ev) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
+    const idx = Math.round(ratio * (n - 1));
+    const cx = xAt(idx);
+    cursor.setAttribute("x1", cx.toFixed(1));
+    cursor.setAttribute("x2", cx.toFixed(1));
+    cursor.setAttribute("visibility", "visible");
+
+    const mV = macroArr[idx];
+    const sV = sentArr[idx];
+    const bP = bmPct[idx];
+    const bC = bmClose[idx];
+    tip.innerHTML = [
+      `<b>${esc(dates[idx])}</b>`,
+      showMacro ? `<span style="color:#5eead4;">● 宏观温度：${mV != null ? `${mV} 分` : "--"}</span>` : "",
+      showSent ? `<span style="color:#fdba74;">● 情绪温度：${sV != null ? `${sV} 分` : "--"}</span>` : "",
+      `<span style="color:#93c5fd;">┄ ${esc(bmName)}：${bC != null ? bC : "--"}（${fmtSigned(bP, 2, "%")}）</span>`,
+    ].filter(Boolean).join("<br>");
+    tip.style.display = "block";
+    const leftPct = (cx / W) * 100;
+    if (leftPct > 62) {
+      tip.style.left = "auto";
+      tip.style.right = "14px";
+    } else {
+      tip.style.right = "auto";
+      tip.style.left = "14px";
+    }
+  });
+  hit.addEventListener("mouseleave", () => {
+    cursor.setAttribute("visibility", "hidden");
+    tip.style.display = "none";
+  });
 }
 
 function renderOverviewNews(newsList) {
@@ -2156,6 +2388,30 @@ function bindEvents() {
     };
   }
   $("#ov-jump-etf").onclick = () => switchView("etf");
+  $$("#ov-trend-days .ov-seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      $$("#ov-trend-days .ov-seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.thermoDays = Number(btn.dataset.days || 60);
+      loadThermometerHistory(false);
+    };
+  });
+  if ($("#ov-trend-benchmark")) {
+    $("#ov-trend-benchmark").onchange = () => {
+      state.thermoBenchmark = $("#ov-trend-benchmark").value || "sh000300";
+      loadThermometerHistory(false);
+    };
+  }
+  if ($("#ov-trend-show-macro")) {
+    $("#ov-trend-show-macro").onchange = () => {
+      if (state.thermoHistory) renderThermometerTrend(state.thermoHistory);
+    };
+  }
+  if ($("#ov-trend-show-sent")) {
+    $("#ov-trend-show-sent").onchange = () => {
+      if (state.thermoHistory) renderThermometerTrend(state.thermoHistory);
+    };
+  }
   $("#ov-toggle-omo-form").onclick = () => {
     const f = $("#ov-omo-form");
     f.hidden = !f.hidden;

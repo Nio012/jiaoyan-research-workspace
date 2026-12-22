@@ -370,7 +370,7 @@ def build_strategy(spec: StrategySpec | dict[str, Any]) -> BaseStrategy:
     return StrategyRegistry.build(resolved)
 
 
-# 开箱即用的 4 套声明式策略模板（按实证稳健度排序：共振择时放首位，无门禁裸追资金流标明为对照反例）
+# 开箱即用的声明式策略模板（按近 3 年 20 相位实证稳健度排序）
 BUILTIN_STRATEGY_TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "tpl_broad_sector_resonance",
@@ -393,6 +393,45 @@ BUILTIN_STRATEGY_TEMPLATES: list[dict[str, Any]] = [
         "market_gate_logic": "all",
         "defensive_asset": "511090",
         "defensive_weight": 0.30,
+        "fee_bps": 5.0,
+    },
+    {
+        "id": "tpl_global_ortho_momentum",
+        "name": "全球正交 7 大类动量轮动（含中韩半导体 + 30年国债防御）",
+        "strategy_type": "rule",
+        "description": "跨资产进攻引擎：在沪深300/红利/中韩半导体(513310)/纳指(513100)/恒生科技(513180)/黄金(518880) 6 个低相关进攻资产中，每 20 日按 20D/60D 复合动量 + 低波选 Top 3（要求 20D 动量 > 0），空余仓位自动切入 30 年国债(511090)。",
+        "universe": "custom",
+        "custom_codes": ["510300", "510880", "513310", "513100", "513180", "518880", "511090"],
+        "rebalance_days": 20,
+        "top_n": 3,
+        "max_single_weight": 0.40,
+        "rank_factors": [
+            {"factor": "ret_20d", "weight": 0.40, "ascending": False},
+            {"factor": "ret_60d", "weight": 0.30, "ascending": False},
+            {"factor": "vol_60d", "weight": 0.30, "ascending": True},
+        ],
+        "asset_filters": [{"factor": "ret_20d", "op": ">", "value": 0}],
+        "market_gates": [],
+        "defensive_asset": "511090",
+        "defensive_weight": 0.0,
+        "fee_bps": 5.0,
+    },
+    {
+        "id": "tpl_all_weather_cross_asset",
+        "name": "跨资产风险平价全天候底仓（债+红利+金+中韩半导体+纳指）",
+        "strategy_type": "fixed_weights",
+        "description": "稳健底仓基准（近 3 年 20 相位夏普约 1.67、最大回撤约 -5.3%）：按低波风险预算配置 30 年国债 40% + 红利 20% + 沪深300 15% + 黄金 10% + 纳指 10% + 中韩半导体 5%，每 60 日再平衡。",
+        "universe": "custom",
+        "custom_codes": ["511090", "510880", "510300", "518880", "513100", "513310"],
+        "fixed_weights": {
+            "511090": 0.40,
+            "510880": 0.20,
+            "510300": 0.15,
+            "518880": 0.10,
+            "513100": 0.10,
+            "513310": 0.05,
+        },
+        "rebalance_days": 60,
         "fee_bps": 5.0,
     },
     {

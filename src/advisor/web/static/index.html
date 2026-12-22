@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>椒盐研究 · A股研究工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237c1d1c'/%3E%3Cstop offset='58%25' stop-color='%2321100d'/%3E%3Cstop offset='100%25' stop-color='%235b3b1f'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='3' y='3' width='58' height='58' rx='12' fill='url(%23g)' stroke='%2390632b' stroke-width='3'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-weight='700' fill='%23f0cf85' font-family='Songti SC,STSong,Noto Serif SC,serif'%3E%E6%A4%92%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=20261220h">
-  <link rel="stylesheet" href="/report-controls.css?v=20261220h">
+  <link rel="stylesheet" href="/styles.css?v=20261221d">
+  <link rel="stylesheet" href="/report-controls.css?v=20261221d">
 </head>
 <body>
   <div class="app-shell">
@@ -87,12 +87,13 @@
           </div>
 
           <div class="ov-dual-thermo">
-            <div class="panel ov-thermo-card" id="ov-broad-macro-card">
+            <div class="panel ov-thermo-card compact" id="ov-broad-macro-card">
               <div class="panel-head">
-                <div><span class="eyebrow">BROAD MACRO &amp; POLICY LIQUIDITY</span><h2>① 广义宏观与政策流动性温度计</h2></div>
+                <div><span class="eyebrow">BROAD MACRO &amp; POLICY LIQUIDITY</span><h2>① 广义宏观与政策流动性</h2></div>
                 <div class="ov-synth-tools">
+                  <span class="ov-delta-pill" id="ov-macro-delta">--</span>
                   <span class="ov-thermo-score" id="ov-macro-score">--</span>
-                  <button class="button secondary mini" id="ov-toggle-omo-form">校准央行 OMO</button>
+                  <button class="button secondary mini" id="ov-toggle-omo-form">校准 OMO</button>
                 </div>
               </div>
               <div class="ov-temp-bar"><i id="ov-macro-pin" style="left:50%"></i></div>
@@ -106,22 +107,59 @@
                 </div>
                 <div class="form-actions"><button type="submit" class="button primary mini">保存并重算净投放</button></div>
               </form>
-              <div class="ov-omo-box" id="ov-omo-box">央行公开市场逆回购（OMO）净投放加载中…</div>
-              <div class="ov-metric-grid" id="ov-macro-metrics"></div>
-              <details class="ov-breakdown"><summary>查看广义宏观白盒评分口径（原始值 × 权重 × 得分）</summary><div id="ov-macro-components"></div></details>
+              <div class="ov-metric-grid four" id="ov-macro-metrics"></div>
+              <details class="ov-breakdown"><summary>白盒评分口径（原始值 × 权重 × 得分）</summary><div id="ov-macro-components"></div></details>
             </div>
 
-            <div class="panel ov-thermo-card" id="ov-sentiment-card">
+            <div class="panel ov-thermo-card compact" id="ov-sentiment-card">
               <div class="panel-head">
-                <div><span class="eyebrow">A-SHARE SENTIMENT &amp; LEVERAGE</span><h2>② A 股市场情绪与筹码温度计</h2></div>
-                <span class="ov-thermo-score" id="ov-sent-score">--</span>
+                <div><span class="eyebrow">A-SHARE SENTIMENT &amp; LEVERAGE</span><h2>② A 股市场情绪与筹码</h2></div>
+                <div class="ov-synth-tools">
+                  <span class="ov-delta-pill" id="ov-sent-delta">--</span>
+                  <span class="ov-thermo-score" id="ov-sent-score">--</span>
+                </div>
               </div>
               <div class="ov-temp-bar"><i id="ov-sent-pin" style="left:50%"></i></div>
-              <div class="ov-thermo-sub" id="ov-sent-regime">对标同花顺/东财编制逻辑 · 成交额 + 涨跌停封板 + 连板 + 两融</div>
-              <div class="ov-nt-box" id="ov-nt-box">国家队 ETF 双因子信号加载中…</div>
-              <div class="ov-metric-grid" id="ov-sent-metrics"></div>
-              <details class="ov-breakdown"><summary>查看 A 股情绪白盒评分口径（原始值 × 滚动分位/权重）</summary><div id="ov-sent-components"></div></details>
+              <div class="ov-thermo-sub" id="ov-sent-regime">两市成交额 + 涨跌停封板 + 两融净买 + 风格差</div>
+              <div class="ov-nt-strip" id="ov-nt-box">国家队 ETF 双因子信号加载中…</div>
+              <div class="ov-metric-grid four" id="ov-sent-metrics"></div>
+              <details class="ov-breakdown"><summary>白盒评分口径（原始值 × 滚动分位/权重）</summary><div id="ov-sent-components"></div></details>
             </div>
+          </div>
+
+          <div class="panel ov-card ov-trend-panel" id="ov-thermo-trend-panel">
+            <div class="panel-head ov-trend-head">
+              <div>
+                <span class="eyebrow">THERMOMETER TREND × BENCHMARK OVERLAY</span>
+                <h2>双温度计历史变化趋势 × 基准指数对照</h2>
+              </div>
+              <div class="ov-trend-controls">
+                <div class="ov-seg" id="ov-trend-days">
+                  <button type="button" class="ov-seg-btn" data-days="30">近30日</button>
+                  <button type="button" class="ov-seg-btn active" data-days="60">近60日</button>
+                  <button type="button" class="ov-seg-btn" data-days="120">近120日</button>
+                  <button type="button" class="ov-seg-btn" data-days="250">近1年</button>
+                </div>
+                <label class="ov-chk"><input type="checkbox" id="ov-trend-show-macro" checked><span class="dot macro"></span>宏观温度</label>
+                <label class="ov-chk"><input type="checkbox" id="ov-trend-show-sent" checked><span class="dot sent"></span>情绪温度</label>
+                <label class="ov-bm-select-wrap">
+                  <span>叠加指数</span>
+                  <select id="ov-trend-benchmark" class="mini-select" style="min-width:116px;">
+                    <option value="sh000300" selected>沪深300</option>
+                    <option value="sh000001">上证指数</option>
+                    <option value="sz399006">创业板指</option>
+                    <option value="sh000688">科创50</option>
+                    <option value="sh000905">中证500</option>
+                    <option value="sh000852">中证1000</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="ov-trend-stats" id="ov-trend-stats">正在加载双温度计历史曲线与指数相关性…</div>
+            <div class="ov-trend-chart-wrap" id="ov-trend-chart-wrap">
+              <div class="empty-state"><span>正在构建双温度计历史曲线…</span></div>
+            </div>
+            <div class="ov-trend-foot" id="ov-trend-foot"></div>
           </div>
 
           <div class="ov-two-col">
@@ -273,12 +311,13 @@
           <div class="ov-two-col">
             <div class="panel ov-card">
               <div class="panel-head">
-                <div><span class="eyebrow">SECTOR ETF 20D / 60D / 120D FLOWS</span><h2>行业 ETF 20 / 60 / 120 日申赎 × 宽基实时体温</h2></div>
+                <div><span class="eyebrow">SECTOR ETF PRICE × 20D/60D/120D FLOWS</span><h2>行业与宽基 ETF 涨跌 × 申赎共振矩阵</h2></div>
                 <button class="button secondary mini" id="ov-jump-etf">进入 ETF 申赎面板 ↗</button>
               </div>
-              <div class="table-wrap"><table class="ov-table">
-                <thead><tr><th>行业板块</th><th>20日净申赎</th><th>60日净申赎</th><th>120日净申赎</th><th>中周期状态</th><th>行业报告</th></tr></thead>
-                <tbody id="ov-sector-tbody"><tr><td colspan="6">正在加载行业 ETF 多周期资金流…</td></tr></tbody>
+              <div class="ov-broad-etf-strip" id="ov-broad-etf-strip"></div>
+              <div class="table-wrap"><table class="ov-table compact">
+                <thead><tr><th>行业板块</th><th>今日涨跌</th><th>20D / 60D涨跌</th><th>20D / 60D净申赎</th><th>120D申赎</th><th>量价申赎状态</th><th>研报</th></tr></thead>
+                <tbody id="ov-sector-tbody"><tr><td colspan="7">正在加载行业 ETF 涨跌与多周期申赎…</td></tr></tbody>
               </table></div>
               <div class="ov-subhead">同花顺 fuyao 核心宽基与风格指数实时快照</div>
               <div class="table-wrap"><table class="ov-table compact">
@@ -793,6 +832,6 @@
     </div>
   </div>
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=20261221c"></script>
+  <script src="/app.js?v=20261221d"></script>
 </body>
 </html>

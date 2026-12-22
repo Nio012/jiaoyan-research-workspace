@@ -2097,57 +2097,214 @@ body.etf-mode .workspace {
 }
 
 .ov-thermo-card {
-  padding: 13px 15px;
+  padding: 10px 13px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .ov-thermo-score {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 800;
   color: var(--primary);
   font-variant-numeric: tabular-nums;
 }
 
+.ov-delta-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #e2e8f0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ov-delta-pill.up { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+.ov-delta-pill.down { background: #ecfdf5; color: #15803d; border-color: #bbf7d0; }
+
 .ov-thermo-sub {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
 }
 
-.ov-omo-box, .ov-nt-box {
+.ov-nt-strip {
   background: var(--card-soft);
   border: 1px solid var(--border);
   border-left: 3px solid var(--primary);
   border-radius: 6px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.45;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-
-.ov-omo-box.net-pos, .ov-nt-box.buy { background: #f0fdf4; border-left-color: var(--down); color: #14532d; }
-.ov-omo-box.net-neg, .ov-nt-box.sell { background: #fef2f2; border-left-color: var(--up); color: #7f1d1d; }
+.ov-nt-strip.buy { background: #f0fdf4; border-left-color: var(--down); color: #14532d; }
+.ov-nt-strip.sell { background: #fef2f2; border-left-color: var(--up); color: #7f1d1d; }
 
 .ov-metric-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
+}
+.ov-metric-grid.four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .ov-mini-metric {
   background: #ffffff;
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 7px 9px;
+  padding: 5px 8px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
-.ov-mini-metric span { font-size: 10.5px; color: var(--muted); }
-.ov-mini-metric b { font-size: 13.5px; color: var(--title); font-variant-numeric: tabular-nums; }
+.ov-mini-metric span { font-size: 10px; color: var(--muted); }
+.ov-mini-metric b { font-size: 13px; color: var(--title); font-variant-numeric: tabular-nums; }
 .ov-mini-metric small { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 双温度计历史趋势 × 基准指数叠加对照面板 */
+.ov-trend-panel {
+  padding: 11px 14px;
+}
+.ov-trend-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ov-trend-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.ov-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #fff;
+}
+.ov-seg-btn {
+  border: none;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ov-seg-btn:last-child { border-right: none; }
+.ov-seg-btn.active {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+.ov-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.ov-chk .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.ov-chk .dot.macro { background: #0d9488; }
+.ov-chk .dot.sent { background: #ea580c; }
+.ov-bm-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ov-trend-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 4px 0 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.ov-trend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.ov-trend-chip.macro { border-left: 3px solid #0d9488; }
+.ov-trend-chip.sent { border-left: 3px solid #ea580c; }
+.ov-trend-chip.bm { border-left: 3px solid #2563eb; }
+.ov-trend-chart-wrap {
+  position: relative;
+  width: 100%;
+  min-height: 218px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.ov-trend-svg {
+  width: 100%;
+  height: 218px;
+  display: block;
+}
+.ov-trend-tooltip {
+  position: absolute;
+  top: 8px;
+  left: 12px;
+  pointer-events: none;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.22);
+  display: none;
+  z-index: 5;
+  font-variant-numeric: tabular-nums;
+}
+.ov-trend-foot {
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.ov-broad-etf-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.ov-broad-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.tag.regime-bull { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+.tag.regime-accum { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+.tag.regime-dist { background: #fff7ed; color: #c2410c; border-color: #fed7aa; }
+.tag.regime-bear { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
 
 .ov-breakdown {
   border-top: 1px dashed var(--border);

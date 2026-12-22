@@ -26,6 +26,7 @@ from advisor.connectors.free_market_data import (
 )
 from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.connectors.research_mcp import discover
+from advisor.connectors.thermometer_history import get_thermometer_history
 from advisor.llm import LLMClient
 from advisor.llm.agy_cli import is_keyless_profile
 from advisor.web.data_freshness import (
@@ -44,7 +45,7 @@ from advisor.web.information_collection import EastmoneyResearchProvider, Recipe
 from advisor.web.stock_deep_dive import _extract_doc_text, _extract_docx_text
 
 SECTOR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("半导体/芯片", ("588200", "512480", "512760")),
+    ("半导体/芯片", ("513310", "588200", "512480", "512760")),
     ("科技/AI通信", ("515000", "515880", "515050", "515980", "562500")),
     ("国防军工", ("512660", "512710")),
     ("医药医疗", ("512170", "512010", "512290")),
@@ -54,6 +55,119 @@ SECTOR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("消费白酒", ("512690", "515170", "510150")),
     ("红利/央企", ("510880", "512890", "515950")),
 )
+
+BROAD_ETFS: tuple[tuple[str, str], ...] = (
+    ("510300", "沪深300ETF"),
+    ("510050", "上证50ETF"),
+    ("510500", "中证500ETF"),
+    ("512100", "中证1000ETF"),
+    ("159915", "创业板ETF"),
+    ("588000", "科创50ETF"),
+)
+
+_ETF_QUOTE_LOCK = threading.Lock()
+_ETF_QUOTE_CACHE: dict[str, Any] = {"ts": 0.0, "data": {}}
+
+
+def _etf_tencent_symbol(code: str) -> str:
+    c = str(code).strip()
+    return f"sh{c}" if c.startswith(("5", "6")) else f"sz{c}"
+
+
+def _fetch_etf_realtime_quotes(codes: list[str], *, force: bool = False) -> dict[str, dict[str, Any]]:
+    """通过腾讯批量行情接口毫秒级拉取 ETF 当日二级市场收盘价、涨跌幅与成交额（15:00 收盘即刻可用）。"""
+    if os.environ.get("ADVISOR_DATA_MODE", "").lower() == "mock":
+        return {}
+    uniq = sorted({str(c).strip() for c in codes if str(c).strip()})
+    if not uniq:
+        return {}
+    now_mono = time.monotonic()
+    with _ETF_QUOTE_LOCK:
+        if not force and _ETF_QUOTE_CACHE["data"] and (now_mono - _ETF_QUOTE_CACHE["ts"]) < 60.0:
+            if all(c in _ETF_QUOTE_CACHE["data"] for c in uniq):
+                return copy.deepcopy(_ETF_QUOTE_CACHE["data"])
+
+    symbols = ",".join(_etf_tencent_symbol(c) for c in uniq)
+    url = f"https://qt.gtimg.cn/q={symbols}"
+    raw_text = ""
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        try:
+            proc = subprocess.run(
+                [curl_bin, "-fsS", "--noproxy", "*", "--max-time", "5", url],
+                capture_output=True,
+                timeout=7,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                raw_text = proc.stdout.decode("gbk", errors="ignore")
+        except Exception:
+            raw_text = ""
+    if not raw_text:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with opener.open(req, timeout=5.0) as resp:
+                raw_text = resp.read().decode("gbk", errors="ignore")
+        except Exception:
+            return {}
+
+    quotes: dict[str, dict[str, Any]] = {}
+    for line in raw_text.splitlines():
+        if '="' not in line:
+            continue
+        try:
+            body = line.split('="', 1)[1].rsplit('";', 1)[0]
+            parts = body.split("~")
+            if len(parts) < 38:
+                continue
+            code = parts[2].strip()
+            price = float(parts[3]) if parts[3] else None
+            pct = float(parts[32]) if parts[32] else None
+            # parts[37] 单位为万元
+            amt_wan = float(parts[37]) if parts[37] else None
+            ts_raw = parts[30].strip() if len(parts) > 30 else ""
+            q_date = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 and ts_raw[:8].isdigit() else ""
+            if code:
+                quotes[code] = {
+                    "code": code,
+                    "name": parts[1].strip(),
+                    "price": round(price, 4) if price is not None else None,
+                    "today_pct": round(pct, 2) if pct is not None else None,
+                    "turnover_yi": round(amt_wan / 10000.0, 2) if amt_wan is not None else None,
+                    "quote_date": q_date,
+                }
+        except (ValueError, IndexError):
+            continue
+
+    if quotes:
+        with _ETF_QUOTE_LOCK:
+            _ETF_QUOTE_CACHE["ts"] = time.monotonic()
+            _ETF_QUOTE_CACHE["data"] = {**_ETF_QUOTE_CACHE.get("data", {}), **quotes}
+    return quotes
+
+
+def _classify_price_flow_regime(flow_anchor: float | None, ret_anchor: float | None) -> str:
+    """结合区间净申赎与 ETF 自身涨跌幅，区分顺势共振、逆势吸筹与逢高派发。"""
+    f = flow_anchor if isinstance(flow_anchor, (int, float)) else 0.0
+    r = ret_anchor if isinstance(ret_anchor, (int, float)) else None
+    if f > 5.0:
+        if r is not None and r <= -3.0:
+            return "逆势吸筹（跌价净申购）"
+        if r is not None and r >= 3.0:
+            return "量价共振上涨"
+        return "资金温和净流入"
+    if f < -5.0:
+        if r is not None and r >= 3.0:
+            return "逢高派发（涨价净赎回）"
+        if r is not None and r <= -3.0:
+            return "量价双弱流出"
+        return "资金温和净流出"
+    if r is not None and r >= 5.0:
+        return "价强量平"
+    if r is not None and r <= -5.0:
+        return "价弱量平"
+    return "量价震荡平衡"
 
 _ETF_CACHE_LOCK = threading.Lock()
 _ETF_FETCH_LOCK = threading.Lock()
@@ -675,7 +789,39 @@ def build_decision_overview(
     mcp_configs = discover()
     pipeline = db.pipeline_status(project_root) if hasattr(db, "pipeline_status") else {}
 
-    # Cross-map industry reports against exact code-matched ETF 20d/60d/120d sector flows
+    # Pull today's secondary-market ETF quotes (price & today_pct available right at 15:00 close!)
+    all_etf_codes_for_quote = [c for _, codes in SECTOR_GROUPS for c in codes] + [c for c, _ in BROAD_ETFS]
+    etf_live_quotes = _fetch_etf_realtime_quotes(all_etf_codes_for_quote, force=(mode == "force_all"))
+
+    def _weighted_return(items: list[dict[str, Any]], key: str) -> float | None:
+        num = 0.0
+        den = 0.0
+        for m in items:
+            val = (m.get("return_pct") or {}).get(key)
+            w = float(m.get("aum_yi") or 0.0)
+            if isinstance(val, (int, float)):
+                wt = w if w > 0.1 else 1.0
+                num += float(val) * wt
+                den += wt
+        return round(num / den, 2) if den > 0 else None
+
+    def _weighted_today_pct(codes_in_group: tuple[str, ...], items_map: dict[str, dict[str, Any]]) -> tuple[float | None, str]:
+        num = 0.0
+        den = 0.0
+        q_date = ""
+        for c in codes_in_group:
+            q = etf_live_quotes.get(c)
+            if not q or not isinstance(q.get("today_pct"), (int, float)):
+                continue
+            w = float((items_map.get(c) or {}).get("aum_yi") or 0.0)
+            wt = w if w > 0.1 else 1.0
+            num += float(q["today_pct"]) * wt
+            den += wt
+            if q.get("quote_date") and q["quote_date"] > q_date:
+                q_date = q["quote_date"]
+        return (round(num / den, 2) if den > 0 else None), q_date
+
+    # Cross-map industry reports against exact code-matched ETF 20d/60d/120d sector flows + returns
     etf_by_code = (etf_multi_horizon.get("by_code") or {}) if etf_multi_horizon.get("available") else {}
     etf_http_by_sector = {str(r.get("sector") or ""): r for r in (etf.get("sector_flows") or [])}
     sector_matrix: list[dict[str, Any]] = []
@@ -686,37 +832,49 @@ def build_decision_overview(
             None,
         )
         code_items = [etf_by_code[c] for c in codes if c in etf_by_code]
+        today_pct, quote_date = _weighted_today_pct(codes, etf_by_code)
         if code_items:
             total_aum = round(sum(float(m.get("aum_yi") or 0.0) for m in code_items), 2)
             f20 = round(sum(float((m.get("flows_yi") or {}).get("20d") or 0.0) for m in code_items), 2)
             f60 = round(sum(float((m.get("flows_yi") or {}).get("60d") or 0.0) for m in code_items), 2)
             f120 = round(sum(float((m.get("flows_yi") or {}).get("120d") or 0.0) for m in code_items), 2)
             f60_pct = round(f60 / total_aum * 100.0, 2) if total_aum > 0.5 else None
+            r5 = _weighted_return(code_items, "5d")
+            r20 = _weighted_return(code_items, "20d")
+            r60 = _weighted_return(code_items, "60d")
+            r120 = _weighted_return(code_items, "120d")
         else:
             total_aum = http_row.get("end_aum_yi")
             f20 = http_row.get("flow_20d_yi")
             f60 = None
             f120 = None
             f60_pct = None
-        if f20 is None and f60 is None and f120 is None and not http_row:
+            r5 = None
+            r20 = http_row.get("twr_pct")
+            r60 = None
+            r120 = None
+        if f20 is None and f60 is None and f120 is None and today_pct is None and not http_row:
             continue
         anchor_flow = f60 if isinstance(f60, (int, float)) else f20
-        if isinstance(anchor_flow, (int, float)) and anchor_flow > 5:
-            flow_signal = "中周期净流入" if f60 is not None else "资金净流入"
-        elif isinstance(anchor_flow, (int, float)) and anchor_flow < -5:
-            flow_signal = "中周期净流出" if f60 is not None else "资金净流出"
-        else:
-            flow_signal = "资金平衡"
+        anchor_ret = r60 if isinstance(r60, (int, float)) else r20
+        flow_signal = _classify_price_flow_regime(anchor_flow, anchor_ret)
         sector_matrix.append({
             **http_row,
             "sector": sec,
             "codes": list(codes),
             "end_aum_yi": total_aum,
+            "today_pct": today_pct,
+            "quote_date": quote_date,
+            "ret_5d_pct": r5,
+            "ret_20d_pct": r20,
+            "ret_60d_pct": r60,
+            "ret_120d_pct": r120,
             "flow_20d_yi": f20,
             "flow_60d_yi": f60,
             "flow_120d_yi": f120,
             "flow_60d_pct": f60_pct,
             "flow_signal": flow_signal,
+            "price_flow_regime": flow_signal,
             "matched_industry_report_id": matched_report.get("id") if matched_report else None,
             "matched_industry_report_title": matched_report.get("report_title") if matched_report else "",
             "twr_pct": http_row.get("twr_pct"),
@@ -725,6 +883,84 @@ def build_decision_overview(
         key=lambda x: float(x["flow_60d_yi"]) if isinstance(x.get("flow_60d_yi"), (int, float)) else (float(x["flow_20d_yi"]) if isinstance(x.get("flow_20d_yi"), (int, float)) else -1e9),
         reverse=True,
     )
+
+    broad_etf_snapshot: list[dict[str, Any]] = []
+    for b_code, b_label in BROAD_ETFS:
+        q = etf_live_quotes.get(b_code) or {}
+        m = etf_by_code.get(b_code) or {}
+        f20_b = (m.get("flows_yi") or {}).get("20d")
+        f60_b = (m.get("flows_yi") or {}).get("60d")
+        r20_b = (m.get("return_pct") or {}).get("20d")
+        r60_b = (m.get("return_pct") or {}).get("60d")
+        if not q and not m:
+            continue
+        broad_etf_snapshot.append({
+            "code": b_code,
+            "name": b_label,
+            "today_pct": q.get("today_pct"),
+            "price": q.get("price"),
+            "turnover_yi": q.get("turnover_yi"),
+            "quote_date": q.get("quote_date") or m.get("latest_date") or "",
+            "ret_20d_pct": r20_b,
+            "ret_60d_pct": r60_b,
+            "flow_20d_yi": f20_b,
+            "flow_60d_yi": f60_b,
+            "price_flow_regime": _classify_price_flow_regime(
+                f60_b if isinstance(f60_b, (int, float)) else f20_b,
+                r60_b if isinstance(r60_b, (int, float)) else r20_b,
+            ),
+        })
+
+    # Dual-thermometer 60D historical trend + HS300 overlay for instant chart render & synthesis context
+    try:
+        thermometer_history = get_thermometer_history(
+            project_root=project_root,
+            db=db,
+            days=60,
+            benchmark="sh000300",
+            force_refresh=(mode == "force_all"),
+        )
+    except Exception:
+        thermometer_history = {"dates": [], "macro_scores": [], "sentiment_scores": [], "stats": {}}
+
+    # Today's post-close incremental market snapshot (available immediately at 15:00 even before 18:30 ETF share release)
+    ind_rows = (market_rotation.get("industry") or {}).get("top10") or []
+    ind_bot = (market_rotation.get("industry") or {}).get("bottom5") or []
+    ind_all_sample = ind_rows + [r for r in ind_bot if r not in ind_rows]
+    ind_by_today = sorted(
+        [r for r in ind_all_sample if isinstance(r.get("change_pct"), (int, float))],
+        key=lambda x: float(x["change_pct"]),
+        reverse=True,
+    )
+    today_close_snapshot = {
+        "as_of": datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M"),
+        "market_phase": (macro.get("refresh_audit") or {}).get("market_phase") or a_share_market_phase(),
+        "indices_today": macro.get("indices") or [],
+        "style_spreads_today": macro.get("style_spreads") or {},
+        "total_turnover_yi": macro.get("total_turnover_yi"),
+        "sentiment_today": macro.get("sentiment") or {},
+        "broad_etfs_today": broad_etf_snapshot,
+        "sector_etfs_today": [
+            {
+                "sector": r["sector"],
+                "today_pct": r.get("today_pct"),
+                "ret_20d_pct": r.get("ret_20d_pct"),
+                "ret_60d_pct": r.get("ret_60d_pct"),
+                "flow_20d_yi": r.get("flow_20d_yi"),
+                "flow_60d_yi": r.get("flow_60d_yi"),
+                "price_flow_regime": r.get("price_flow_regime"),
+            }
+            for r in sector_matrix
+        ],
+        "industry_today_leaders": [
+            {"name": r.get("name"), "today_pct": r.get("change_pct"), "return_60d": r.get("return_60d")}
+            for r in ind_by_today[:5]
+        ],
+        "industry_today_laggards": [
+            {"name": r.get("name"), "today_pct": r.get("change_pct"), "return_60d": r.get("return_60d")}
+            for r in list(reversed(ind_by_today[-5:]))
+        ] if len(ind_by_today) >= 5 else [],
+    }
 
     macro_audit = macro.get("refresh_audit") or {}
     audit_items = dict(macro_audit.get("items") or {})
@@ -755,6 +991,9 @@ def build_decision_overview(
             "items": audit_items,
         },
         "sector_matrix": sector_matrix,
+        "broad_etf_snapshot": broad_etf_snapshot,
+        "thermometer_history": thermometer_history,
+        "today_close_snapshot": today_close_snapshot,
         "portfolio": portfolio,
         "catalysts": catalysts,
         "briefings": briefings,
@@ -845,14 +1084,25 @@ def synthesize_decision_overview(
     }
     report_tracking = db.list_report_tracking(report_type="stock", limit=10) if hasattr(db, "list_report_tracking") else []
 
+    th_raw = overview.get("thermometer_history") or {}
+    thermometer_trend_summary = {
+        "as_of": th_raw.get("as_of"),
+        "window_days": th_raw.get("days"),
+        "benchmark": th_raw.get("benchmark"),
+        "stats": th_raw.get("stats"),
+    }
+
     compact_context = {
         "generated_at": overview["generated_at"],
         "refresh_summary": overview["refresh_summary"],
         "market_batch_refresh": batch_refresh_summary or {},
         "headline": overview["headline"],
+        "today_close_snapshot": overview.get("today_close_snapshot"),
         "broad_macro_thermometer": overview["macro"].get("broad_macro"),
         "market_sentiment_thermometer": overview["macro"].get("market_sentiment"),
+        "thermometer_trend_60d": thermometer_trend_summary,
         "core_indices": overview["macro"].get("indices"),
+        "broad_etf_price_and_flow": overview.get("broad_etf_snapshot"),
         "etf_national_team_signal": overview["etf"].get("latest_signal"),
         "etf_multi_horizon_60_120d": etf_mh_compact,
         "sector_etf_flows_20d_60d_120d": overview["sector_matrix"],
@@ -870,26 +1120,31 @@ def synthesize_decision_overview(
     }
 
     system_prompt = (
-        "你是「椒盐研究」统一投研决策总控官（已合并原盘前推演与宏观总览）。你的任务是把广义宏观与政策温度计"
-        "（央行公开市场逆回购净投放/净回笼、中美国债收益率、VIX 恐慌指数、汇率与央行/证监会/国际政治实时快讯）、"
-        "A 股市场情绪温度计（成交额、涨跌停封板率、连板高度、两融）、国家队与行业 ETF 资金流、55 行业轮换强弱、"
-        "海外隔夜市场映射、行业/个股 v2.0 深度报告、用户投喂的外部研报资料、核心观察池与硬催化剂日历，"
-        "整合成一份高度凝练、结论先行的一页式《椒盐研究统一综合研判》。\n"
+        "你是「椒盐研究」统一投研决策总控官（已合并原盘前推演与宏观总览）。你的任务是把今日 A 股收盘行情增量、"
+        "双温度计及其近 5D/20D/60D 趋势变化（宏观流动性与 A 股情绪，含与指数的相关性）、国家队与行业 ETF 的「涨跌表现 + 份额申赎」、"
+        "55 行业轮换强弱、海外隔夜市场映射、行业/个股 v2.0 深度报告、用户投喂的外部研报资料、核心观察池与硬催化剂日历，"
+        "整合成一份高度凝练、增量信息密集、结论先行的一页式《椒盐研究统一综合研判》。\n"
         "硬性纪律：\n"
         "1. 严格使用简体中文与全角中文标点，阿拉伯数字，日期 YYYY-MM-DD；\n"
         "2. 严格区分【已核实实时数据 / 央行与政策公告 / 实时新闻 / 用户投喂研报 / 深度报告结论 / 模型推演 / 数据缺口】，数据不足直说不确定，绝不编造；\n"
         "3. 不输出无理由的直接下单/满仓喊单指令，而是给出情景判断、仓位风险预算区间、风格倾向与明确触发/证伪条件；\n"
-        "4. 【60–120 日持股周期与资金面口径边界硬约束】本每日综合研判核心反映**资金面（宽基与行业 ETF 20D/60D/120D 净申赎、板块资金持续度与 120D 拥挤度）及市场动量状态，不代表长期基本面改善或估值低估**：\n"
-        "   - 方向判断须以 60D/120D 行业超额收益（rs_60d/rs_120d）、行业 ETF 20D/60D/120D 累计净申赎（`sector_etf_flows_20d_60d_120d`）、宽基 vs 行业主题资金剪刀差及 120D 拥挤度为核心依据，单日涨跌仅作防追高择时参考；\n"
-        "   - 凡 `latest_industry_reports` 中**已有相关行业深度研报**的赛道，显式做「资金面 × 既有研报基本面/估值结论」交叉印证；\n"
-        "   - 凡**尚未开展过行业深度研究**的赛道，只如实客观标注为“资金面/轮换动量信号”，**必须明确提醒用户：此信号仅看资金面、不代表长期基本面改善，后续落地配置前仍须结合行业研究与个股深度分析综合判断**；\n"
-        "5. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点（指出与市场硬数据一致或冲突之处）；\n"
-        "6. 必须输出 5 个清晰章节：\n"
-        "   - ## 1. 一句话总控定调、宽基 vs 行业 ETF 中周期共振与仓位风险预算（必须对比宽基与行业主题在 20D/60D/120D 三个周期的资金是否形成合力）\n"
-        "   - ## 2. 55 行业 60–120 日轮换 × 行业 ETF 20/60/120D 资金共振判断（分三档：中周期主攻 / 低拥挤左侧埋伏 / 高拥挤警示，附核心硬数字表格）\n"
+        "4. 【盘后双轨增量硬纪律】若当前处于 15:05–18:30 刚收盘窗口（当日 ETF 申赎份额/净值尚未公布），**绝不能因缺少当日 ETF 申赎就产出空洞或重复昨日的结论**：\n"
+        "   - 必须首先充分提炼 `today_close_snapshot` 中的**今日 A 股真实终盘增量**：7 大指数今日收盘涨跌与风格剪刀差（成长 vs 红利、小盘 vs 大盘、科创 vs 300）、两市成交额与涨跌停/封板率、今日 55 行业领涨/领跌异动，以及 `broad_etf_price_and_flow` / `sector_etf_flows_20d_60d_120d` 中的 **ETF 今日二级市场收盘涨跌幅（`today_pct`）**；\n"
+        "   - 明确对比“今日市场价格发生了什么边际变化”与“截至上一交易日的中周期 ETF 申赎/筹码结构”，指出今日走势是强化了原有趋势还是出现了背离拐点；\n"
+        "5. 【ETF 必须“申赎 × 涨跌”双维结合，禁止只谈申赎不谈涨跌】：\n"
+        "   - 分析宽基与 9 大行业 ETF 时，必须同时引用 `today_pct`、`ret_20d_pct` / `ret_60d_pct`（自身涨跌）与 `flow_20d_yi` / `flow_60d_yi` / `flow_120d_yi`（净申赎）及 `price_flow_regime`，清晰区分「量价共振上涨」「逆势吸筹（跌价净申购）」「逢高派发（涨价净赎回）」「量价双弱流出」；\n"
+        "6. 【双温度计必须讲趋势与相关性，禁止只报静态单点分】：\n"
+        "   - 必须引用 `thermometer_trend_60d` 中宏观/情绪温度计的近 5 日、20 日变化方向（`delta_5d` / `delta_20d`）、所处 60 日分位及与基准指数的同期/领先相关性，说明当前是升温通道、降温通道还是极端拐点；\n"
+        "7. 【60–120 日持股周期与资金面口径边界硬约束】中周期配置方向仍以 60D/120D 行业超额收益（rs_60d/rs_120d）、行业 ETF 涨跌×申赎共振与 120D 拥挤度为锚：\n"
+        "   - 凡 `latest_industry_reports` 中**已有相关行业深度研报**的赛道，显式做「资金与价格动量 × 既有研报基本面/估值结论」交叉印证；\n"
+        "   - 凡**尚未开展过行业深度研究**的赛道，只如实客观标注为“资金面/价格动量信号”，**必须明确提醒用户：此信号仅看资金面与价格动量、不代表长期基本面改善，后续落地配置前仍须结合行业研究与个股深度分析综合判断**；\n"
+        "8. 若 `user_uploaded_briefings` 非空，必须明确评价并交叉验证用户投喂的外部研报核心论点；\n"
+        "9. 必须输出 5 个清晰章节：\n"
+        "   - ## 1. 今日收盘增量复盘、双温度计趋势与总控仓位预算（先讲今日 A 股指数/风格/成交额/宽基 ETF 涨跌的核心边际变化，再结合宏观与情绪温度计 5D/20D 趋势与宽基 vs 行业 ETF 涨跌×申赎给出总控定调与仓位预算）\n"
+        "   - ## 2. 55 行业 60–120 日轮换 × 行业 ETF「涨跌 + 申赎」共振矩阵（必须同时列出今日涨跌、20D/60D 涨跌、20D/60D/120D 净申赎与量价申赎状态，分三档：量价共振主攻 / 逆势吸筹左侧埋伏 / 逢高派发或高拥挤警示）\n"
         "   - ## 3. 核心观察池逐只 60–120 日行动策略、赔率锚与硬证伪红线（Markdown 表格）\n"
         "   - ## 4. 实时政策/国际要闻、外部投喂研报与硬催化剂交叉核验\n"
-        "   - ## 5. 反共识警示与期限错配排雷（明确挑出“单日热度高但 60–120 日资金背离/拥挤过热”的伪信号）"
+        "   - ## 5. 反共识警示与期限错配排雷（明确挑出“单日热度高但 60–120 日资金背离/逢高派发”的伪信号）"
     )
     user_prompt = (
         f"用户本次特别关注点：{user_focus or '无，按常规全维度综合研判输出'}\n\n"
@@ -902,7 +1157,7 @@ def synthesize_decision_overview(
         api_key,
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         module_name="decision_overview_synthesis",
-        prompt_version="overview-2.1.0",
+        prompt_version="overview-2.2.0",
         input_summary=f"unified_overview({mode}) {user_focus[:100]}",
         response_format="markdown",
     )

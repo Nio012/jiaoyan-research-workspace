@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from advisor.connectors.fuyao_data_layer import fetch_macro_thermometer
 from advisor.connectors.research_mcp import connection_status
+from advisor.connectors.thermometer_history import get_thermometer_history
 from advisor.llm.agy_cli import is_keyless_profile
 from advisor.web.data_freshness import normalize_refresh_mode
 from advisor.web.decision_overview import (
@@ -106,6 +107,22 @@ def _get_macro_thermometer(ctx: RouteContext) -> RouteResult:
         refresh_mode=refresh_mode or None,
         db=ctx.app.db,
         project_root=ctx.app.project_root,
+    )
+
+
+def _get_thermometer_history(ctx: RouteContext) -> RouteResult:
+    try:
+        days = int(ctx.q("days", "60") or 60)
+    except ValueError:
+        days = 60
+    benchmark = ctx.q("benchmark", "sh000300") or "sh000300"
+    force = ctx.q_bool("refresh")
+    return 200, get_thermometer_history(
+        project_root=ctx.app.project_root,
+        db=ctx.app.db,
+        days=days,
+        benchmark=benchmark,
+        force_refresh=force,
     )
 
 
@@ -778,6 +795,7 @@ EXACT_ROUTES: dict[str, dict[str, ExactHandler]] = {
         "/api/etf/status": _get_etf_status,
         "/api/bootstrap": _get_bootstrap,
         "/api/overview": _get_overview,
+        "/api/overview/thermometer-history": _get_thermometer_history,
         "/api/macro/thermometer": _get_macro_thermometer,
         "/api/briefings": _get_briefings,
         "/api/catalysts": _get_catalysts,
