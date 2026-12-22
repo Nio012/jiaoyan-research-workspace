@@ -49,7 +49,8 @@ cd jiaoyan-research-workspace
 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+# 国内网络建议使用清华镜像源大幅提速：
+pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 ### 2. 配置您自己的数据源（可选，推荐）
@@ -68,9 +69,13 @@ cp .env.example .env
 ```bash
 chmod +x scripts/launch_workspace.sh
 ./scripts/launch_workspace.sh
+# 或直接使用 CLI 入口启动本地 Web 服务：
+.venv/bin/a-share-advisor-web --host 127.0.0.1 --port 8765
 ```
 
 浏览器打开 **`http://127.0.0.1:8765`**。
+
+> **首次启动提示**：新环境无本地缓存时，打开首页「决策总览」会自动拉取一次公开宏观与市场快照，耗时约 15–30 秒，请稍候片刻或先点击顶部「模型设置」配置您的 API Key。
 
 ### 4. 配置您自己的推理模型（BYOK）
 
